@@ -364,6 +364,34 @@ pub(crate) fn device_id_path_in(base: &std::path::Path, scope: &str) -> std::pat
     base.join(name)
 }
 
+/// 读取已持久化的 32 位十六进制 `device_id`（不存在或格式不合法返回 `None`，不自动生成）。
+pub(crate) fn read_device_id_in(base: &std::path::Path, scope: &str) -> Option<String> {
+    let path = device_id_path_in(base, scope);
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let trimmed = raw.trim().to_string();
+    if trimmed.len() == 32 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+/// 写入 32 位十六进制 `device_id`（供备份恢复使用，确保换机后不触发 10121 锁号）。
+pub(crate) fn write_device_id_in(
+    base: &std::path::Path,
+    scope: &str,
+    device_id: &str,
+) -> Result<(), Error> {
+    let trimmed = device_id.trim();
+    if trimmed.len() != 32 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(ErrorKind::client(format!(
+            "非法的 device_id 格式（应为 32 位十六进制）：{trimmed}"
+        )));
+    }
+    let path = device_id_path_in(base, scope);
+    crate::api::session::write_file_private(&path, trimmed.as_bytes())
+}
+
 /// 同上，但 HOME 基目录由调用方指定（测试注入隔离目录用）。
 ///
 /// 写盘走 `session::write_file_private`：父目录不存在时自己建（`$HOME` 正常

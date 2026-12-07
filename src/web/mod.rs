@@ -36,12 +36,14 @@ use crate::web::http::{
 };
 use crate::web::state::{AccountSessionAction, Shared, State, lock_state};
 use routes::{
-    handle_accounts, handle_add_account, handle_batch, handle_blockers_get, handle_blockers_put,
-    handle_cheat, handle_del_account, handle_device_get, handle_device_put, handle_egress_put,
-    handle_fences, handle_login, handle_login_all, handle_login_one, handle_logout_one,
-    handle_netcheck, handle_obs_fetch, handle_plan, handle_points, handle_raw,
-    handle_record_detail, handle_records, handle_run, handle_semester, handle_starttimes,
-    handle_switch, handle_toggle,
+    handle_accounts, handle_add_account, handle_ai_list, handle_ai_records, handle_ai_submit,
+    handle_audit, handle_backup_export, handle_backup_import, handle_batch, handle_blockers_get,
+    handle_blockers_put, handle_cheat, handle_del_account, handle_device_get, handle_device_put,
+    handle_egress_put, handle_fences, handle_gmttime, handle_login, handle_login_all,
+    handle_login_one, handle_logout_one, handle_netcheck, handle_obs_fetch, handle_overview,
+    handle_plan, handle_points, handle_presets_delete, handle_presets_get, handle_presets_save,
+    handle_raw, handle_record_detail, handle_records, handle_run, handle_semester,
+    handle_starttimes, handle_submissions, handle_switch, handle_toggle,
 };
 
 /// 同时在处理的请求上限。
@@ -312,6 +314,47 @@ fn handle(mut request: tiny_http::Request, state: Shared) -> Result<(), Error> {
         (Method::Get, "/api/health") => {
             json_ok(request, json!({"ok": true, "version": crate::VERSION}))
         }
+        (Method::Get, "/api/overview") => handle_overview(request, state),
+        (Method::Get, "/api/gmttime") => handle_gmttime(request, state),
+        (Method::Get, "/api/submissions") => handle_submissions(request, state),
+        (Method::Post, "/api/audit") => {
+            let body = match read_json(&mut request) {
+                Ok(v) => v,
+                Err(e) => return json_err_code(request, 400, &e.to_string()),
+            };
+            handle_audit(request, state, &body)
+        }
+        (Method::Get, "/api/ai/list") => handle_ai_list(request, state),
+        (Method::Get, "/api/ai/records") => handle_ai_records(request, state, &query),
+        (Method::Post, "/api/ai/submit") => {
+            let body = match read_json(&mut request) {
+                Ok(v) => v,
+                Err(e) => return json_err_code(request, 400, &e.to_string()),
+            };
+            handle_ai_submit(request, state, &body)
+        }
+        (Method::Get, "/api/presets") => handle_presets_get(request),
+        (Method::Post, "/api/presets") => {
+            let body = match read_json(&mut request) {
+                Ok(v) => v,
+                Err(e) => return json_err_code(request, 400, &e.to_string()),
+            };
+            handle_presets_save(request, &body)
+        }
+        (Method::Post, "/api/backup/export") => {
+            let body = match read_json(&mut request) {
+                Ok(v) => v,
+                Err(e) => return json_err_code(request, 400, &e.to_string()),
+            };
+            handle_backup_export(request, state, &body)
+        }
+        (Method::Post, "/api/backup/import") => {
+            let body = match read_json(&mut request) {
+                Ok(v) => v,
+                Err(e) => return json_err_code(request, 400, &e.to_string()),
+            };
+            handle_backup_import(request, state, &body)
+        }
         // 出口 IP 自检（#10）：显示提交时服务端用的公网 IP，并标出是否走了代理。
         // 探测失败返回 ok:false，前端显示「出口未知」，不阻塞任何功能。
         (Method::Get, "/api/egress-ip") => json_ok(request, crate::api::egress::cached_json()),
@@ -333,12 +376,23 @@ fn handle(mut request: tiny_http::Request, state: Shared) -> Result<(), Error> {
                     _ => json_err_code(request, 404, "unknown account action"),
                 };
             }
+            if let Some(rest) = path.strip_prefix("/api/presets/") {
+                if method == Method::Delete && !rest.is_empty() && !rest.contains('/') {
+                    return handle_presets_delete(request, rest);
+                }
+                return json_err_code(request, 404, "unknown preset action");
+            }
             if let Some(rest) = path.strip_prefix("/api/record/") {
                 let rrid: i64 = match rest.parse() {
                     Ok(v) => v,
                     Err(_) => return json_err_code(request, 400, "rrid 不是数字"),
                 };
                 return handle_record_detail(request, state, rrid);
+            }
+            // SPA 前端路由兜底：非 /api/ 且不含文件扩展名的 GET 请求一律回 index.html，
+            // 保证刷新 /run、/accounts、/audit、/settings 等页面不 404。
+            if method == Method::Get && !path.starts_with("/api/") && !path.contains('.') {
+                return respond_static(request, INDEX_HTML.as_bytes(), "text/html; charset=utf-8");
             }
             json_err_code(request, 404, "not found")
         }

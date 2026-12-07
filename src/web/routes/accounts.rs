@@ -20,6 +20,20 @@ use crate::web::state::{AccountSessionAction, Shared, lock_state, remote_logout}
 use serde_json::{Value, json};
 
 pub(crate) fn account_view(a: &crate::api::accounts::Account, current: bool) -> Value {
+    let now_ms = crate::crypto::envelope::now_ms();
+    let since = a.since_submit_sec(now_ms);
+    let cooldown_left = if a.last_submit_ms > 0 && since < 600 {
+        600 - since
+    } else {
+        0
+    };
+    let scope = if a.username.is_empty() {
+        a.id.as_str()
+    } else {
+        a.username.as_str()
+    };
+    let model = crate::api::client::account_model(scope);
+    let cpu_model = crate::api::client::resolve_cpu_model(model.as_deref());
     json!({
         "id": a.id,
         "username": a.username,
@@ -33,6 +47,9 @@ pub(crate) fn account_view(a: &crate::api::accounts::Account, current: bool) -> 
         "hasPassword": !a.password_enc.is_empty(),
         "lastLoginMs": a.last_login_ms,
         "lastSubmitMs": a.last_submit_ms,
+        "cooldownLeftSec": cooldown_left,
+        "model": model,
+        "cpuModel": cpu_model,
         "current": current,
     })
 }
@@ -233,7 +250,7 @@ pub(crate) fn handle_login_one(
         }
     };
 
-    let mut client = Client::new(DeviceProfile::default());
+    let mut client = Client::new(DeviceProfile::for_account(&username));
     match login(&mut client, &username, &password) {
         Ok(LoginOutcome::Ok(profile)) => {
             let mut st = lock_state(&state);
@@ -274,7 +291,7 @@ pub(crate) fn handle_login_all(request: tiny_http::Request, state: Shared) -> Re
             // 错开，避免同 IP 短时间连续登录触发风控
             std::thread::sleep(std::time::Duration::from_millis(1500));
         }
-        let mut client = Client::new(DeviceProfile::default());
+        let mut client = Client::new(DeviceProfile::for_account(user));
         match login(&mut client, user, pass) {
             Ok(LoginOutcome::Ok(profile)) => {
                 let mut st = lock_state(&state);

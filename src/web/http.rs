@@ -96,7 +96,10 @@ pub(super) fn respond_json(
     let s = serde_json::to_string(&body).unwrap_or_else(|_| "{}".into());
     let resp = Response::from_string(s)
         .with_status_code(status)
-        .with_header(header("Content-Type", "application/json; charset=utf-8"));
+        .with_header(header("Content-Type", "application/json; charset=utf-8"))
+        .with_header(header("X-Content-Type-Options", "nosniff"))
+        .with_header(header("X-Frame-Options", "DENY"))
+        .with_header(header("Referrer-Policy", "no-referrer"));
     request.respond(resp).map_err(ErrorKind::Storage)
 }
 
@@ -164,7 +167,13 @@ pub(super) fn respond_static(
     // 按字节回：前端资源里有 png（Leaflet 默认图标），&str 装不下。
     let resp = Response::from_data(body.to_vec())
         .with_header(header("Content-Type", content_type))
+        .with_header(header("X-Content-Type-Options", "nosniff"))
+        .with_header(header("X-Frame-Options", "DENY"))
         .with_header(header("Referrer-Policy", "no-referrer"))
+        .with_header(header(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.is.autonavi.com; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+        ))
         // 不设这个头，浏览器会一直用缓存的旧页面：改了按钮逻辑用户也看不到，
         // 点了还是旧行为（表现为「退出键没反应」）。
         .with_header(header(

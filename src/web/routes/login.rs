@@ -46,7 +46,7 @@ pub(crate) fn handle_login(
         }
     }
 
-    let mut client = Client::new(DeviceProfile::default());
+    let mut client = Client::new(DeviceProfile::for_account(&username));
     match login(&mut client, &username, &password) {
         Ok(LoginOutcome::Ok(profile)) => {
             let mut st = lock_state(&state);

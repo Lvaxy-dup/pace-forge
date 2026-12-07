@@ -1,0 +1,1266 @@
+import { useEffect, useMemo, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  AlertTriangle,
+  ArrowLeftRight,
+  Bookmark,
+  CheckCircle2,
+  Compass,
+  Crosshair,
+  Eraser,
+  Flag,
+  Gauge,
+  Layers,
+  MapPin,
+  Pencil,
+  Play,
+  RotateCcw,
+  Save,
+  ShieldCheck,
+  Shuffle,
+  Sparkles,
+  Trash2,
+  XCircle,
+} from 'lucide-react';
+import { api } from '@/api/client';
+import type {
+  CheckpointItem,
+  FenceItem,
+  PlanResponse,
+  RoutePreset,
+  RunResponse,
+  StartTimePreview,
+} from '@/api/types';
+import { LeafletMap } from '@/components/LeafletMap';
+import { Badge, Button, Card, Modal, cn, useToast } from '@/components/ui';
+import { polylineLengthM, toGcj02, type CoordLatLng } from '@/lib/geo';
+
+function fmtPaceSec(secPerKm: number): string {
+  if (!Number.isFinite(secPerKm) || secPerKm <= 0) return '—';
+  const total = Math.round(secPerKm);
+  return `${Math.floor(total / 60)}′${String(total % 60).padStart(2, '0')}″`;
+}
+
+export function RunStudioPage() {
+  const queryClient = useQueryClient();
+  const toast = useToast();
+
+  // 核心表单参数
+  const [sportType, setSportType] = useState<'1' | '4'>('1');
+  const [routeMode, setRouteMode] = useState<'free' | 'stadium' | 'draw'>('free');
+  const [lane, setLane] = useState('1');
+  const [distance, setDistance] = useState('2.0');
+  const [paceMin, setPaceMin] = useState('5.8');
+  const [paceMax, setPaceMax] = useState('6.8');
+  const [autoDur, setAutoDur] = useState(true);
+  const [duration, setDuration] = useState('13');
+  const [naturalJitter, setNaturalJitter] = useState(true);
+  const [altMin, setAltMin] = useState('');
+  const [altMax, setAltMax] = useState('');
+  const [steps, setSteps] = useState('');
+  const [noRoads, setNoRoads] = useState(false);
+
+  // 时间模式
+  const [whenMode, setWhenMode] = useState<'now' | 'at' | 'ago' | 'rand'>('now');
+  const [atTime, setAtTime] = useState('07:30');
+  const [daysAgo, setDaysAgo] = useState('0');
+  const [agoMin, setAgoMin] = useState('60');
+
+  // 坐标与围栏
+  const [coordSys, setCoordSys] = useState<'gcj02' | 'bd09' | 'wgs84'>('gcj02');
+  const [latStr, setLatStr] = useState('');
+  const [lngStr, setLngStr] = useState('');
+  const [endLatStr, setEndLatStr] = useState('');
+  const [endLngStr, setEndLngStr] = useState('');
+  const [selectedFenceIdx, setSelectedFenceIdx] = useState('');
+
+  // 路线预设状态
+  const [activePresetId, setActivePresetId] = useState('');
+  const [presetModalOpen, setPresetModalOpen] = useState(false);
+  const [presetName, setPresetName] = useState('');
+  const [presetSaving, setPresetSaving] = useState(false);
+
+  // 地图交互状态
+  const [mapMode, setMapMode] = useState<'none' | 'pick-start' | 'pick-end' | 'draw' | 'blocker'>('none');
+  const [showPreviewTrack, setShowPreviewTrack] = useState(true);
+  const [fence, setFence] = useState<FenceItem | null>(null);
+  const [checkpoints, setCheckpoints] = useState<CheckpointItem[]>([]);
+  const [drawnPoints, setDrawnPoints] = useState<CoordLatLng[]>([]);
+  const [blockers, setBlockers] = useState<CoordLatLng[][]>([]);
+  const [activeBlocker, setActiveBlocker] = useState<CoordLatLng[]>([]);
+
+  // 规划 & 提交结果
+  const [planLoading, setPlanLoading] = useState(false);
+  const [pointsLoading, setPointsLoading] = useState(false);
+  const [planResult, setPlanResult] = useState<PlanResponse | null>(null);
+  const [runResult, setRunResult] = useState<RunResponse | null>(null);
+  const [confirmState, setConfirmState] = useState<{
+    dist: number;
+    dur: number;
+    startPreview: StartTimePreview | null;
+  } | null>(null);
+  const [submitLoading, setSubmitLoading] = useState(false);
+
+  const { data: fencesData } = useQuery({
+    queryKey: ['fences'],
+    queryFn: api.fences,
+    staleTime: 300_000,
+  });
+
+  const { data: presetsData, refetch: refetchPresets } = useQuery({
+    queryKey: ['presets'],
+    queryFn: api.presets,
+    staleTime: 60_000,
+  });
+
+  const presets = presetsData?.items ?? [];
+
+  useEffect(() => {
+    api
+      .blockers()
+      .then((res) => {
+        if (Array.isArray(res.polys)) setBlockers(res.polys);
+      })
+      .catch(() => {});
+  }, []);
+
+  const computedDur = useMemo(() => {
+    const d = Number(distance);
+    const p1 = Number(paceMin);
+    const p2 = Number(paceMax);
+    if (autoDur && d > 0 && p1 > 0 && p2 >= p1) {
+      return Number((((p1 + p2) / 2) * d).toFixed(1));
+    }
+    return Number(duration) || 12;
+  }, [autoDur, distance, paceMin, paceMax, duration]);
+
+  // 实时「平均配速 vs 主体配速」安全区估算（参考 README：起步窗口约占 ~14.5% 时长且几乎不产里程）
+  const paceAnalysis = useMemo(() => {
+    const dist = Number(distance);
+    const durMin = computedDur;
+    if (!(dist > 0) || !(durMin > 0)) return null;
+    const totalSec = durMin * 60;
+    const startupSec = Math.min(110, Math.round(totalSec * 0.145));
+    const avgPaceSec = totalSec / dist;
+    const bodyPaceSec = Math.max(60, totalSec - startupSec) / dist;
+    // 常见学校配速安全区间 5'00" (300s) ~ 10'00" (600s)
+    const lowerBound = 300;
+    const upperBound = 600;
+    const marginLo = bodyPaceSec - lowerBound;
+    const marginHi = upperBound - bodyPaceSec;
+    const minMargin = Math.min(marginLo, marginHi);
+    const status: 'safe' | 'edge' | 'danger' =
+      minMargin < 0 ? 'danger' : minMargin < 45 ? 'edge' : 'safe';
+    const pct = Math.max(0, Math.min(100, ((bodyPaceSec - 240) / (660 - 240)) * 100));
+    return { avgPaceSec, bodyPaceSec, status, minMargin, pct, startupSec };
+  }, [distance, computedDur]);
+
+  const startAnchor = useMemo<CoordLatLng | null>(() => {
+    const a = Number(latStr);
+    const b = Number(lngStr);
+    if (!latStr.trim() || !lngStr.trim() || !Number.isFinite(a) || !Number.isFinite(b)) return null;
+    return toGcj02(a, b, coordSys);
+  }, [latStr, lngStr, coordSys]);
+
+  const endAnchor = useMemo<CoordLatLng | null>(() => {
+    const a = Number(endLatStr);
+    const b = Number(endLngStr);
+    if (!endLatStr.trim() || !endLngStr.trim() || !Number.isFinite(a) || !Number.isFinite(b)) {
+      return null;
+    }
+    return [a, b];
+  }, [endLatStr, endLngStr]);
+
+  const drawnLengthM = useMemo(() => polylineLengthM(drawnPoints), [drawnPoints]);
+
+  const handleApplyRecommendedPace = () => {
+    setPaceMin('6.5');
+    setPaceMax('7.4');
+    setAutoDur(true);
+    toast.push('已调整为安全配速区间（主体配速落在 5′50″~6′30″ 中央区）', 'success');
+  };
+
+  const handleLoadPreset = (id: string) => {
+    setActivePresetId(id);
+    const p = presets.find((x) => x.id === id);
+    if (!p) return;
+    setSportType(p.sportType === 4 ? '4' : '1');
+    setRouteMode(p.mode);
+    setLane(String(p.lane || 1));
+    setDistance(String(p.distance));
+    setPaceMin(String(p.paceMin));
+    setPaceMax(String(p.paceMax));
+    setAltMin(p.altMin !== undefined ? String(p.altMin) : '');
+    setAltMax(p.altMax !== undefined ? String(p.altMax) : '');
+    setNoRoads(Boolean(p.noRoads));
+    setCoordSys('gcj02');
+    setLatStr(p.centerLat !== undefined ? String(p.centerLat) : '');
+    setLngStr(p.centerLng !== undefined ? String(p.centerLng) : '');
+    setEndLatStr(p.endLat !== undefined ? String(p.endLat) : '');
+    setEndLngStr(p.endLng !== undefined ? String(p.endLng) : '');
+    setDrawnPoints(p.customPath || []);
+    toast.push(`已加载路线预设「${p.name}」`, 'success');
+  };
+
+  const handleSavePreset = async () => {
+    const name = presetName.trim();
+    if (!name) {
+      toast.push('请给路线预设起个名字', 'warn');
+      return;
+    }
+    setPresetSaving(true);
+    try {
+      const payload: Omit<RoutePreset, 'updatedAtMs'> = {
+        id: activePresetId || '',
+        name,
+        sportType: Number(sportType) === 4 ? 4 : 1,
+        mode: routeMode,
+        lane: Number(lane) || 1,
+        distance: Number(distance) || 2.0,
+        paceMin: Number(paceMin) || 5.8,
+        paceMax: Number(paceMax) || 6.8,
+        altMin: altMin.trim() ? Number(altMin) : undefined,
+        altMax: altMax.trim() ? Number(altMax) : undefined,
+        centerLat: startAnchor?.[0],
+        centerLng: startAnchor?.[1],
+        endLat: endAnchor?.[0],
+        endLng: endAnchor?.[1],
+        noRoads,
+        customPath: drawnPoints,
+      };
+      const res = await api.savePreset(payload);
+      setActivePresetId(res.preset.id);
+      setPresetModalOpen(false);
+      await refetchPresets();
+      await queryClient.invalidateQueries({ queryKey: ['overview'] });
+      toast.push(`预设「${res.preset.name}」已保存`, 'success');
+    } catch (err) {
+      toast.push(err instanceof Error ? err.message : '保存预设失败', 'error');
+    } finally {
+      setPresetSaving(false);
+    }
+  };
+
+  const handleDeletePreset = async () => {
+    if (!activePresetId) return;
+    try {
+      await api.deletePreset(activePresetId);
+      setActivePresetId('');
+      await refetchPresets();
+      await queryClient.invalidateQueries({ queryKey: ['overview'] });
+      toast.push('已删除当前路线预设', 'info');
+    } catch (err) {
+      toast.push(err instanceof Error ? err.message : '删除预设失败', 'error');
+    }
+  };
+
+  const handleReverseRoute = () => {
+    if (drawnPoints.length >= 2) {
+      setDrawnPoints((prev) => [...prev].reverse());
+      toast.push('已反转手绘路线方向（反向跑为自然真人特征，可降低轨迹同向重合度）', 'success');
+      return;
+    }
+    if (startAnchor && endAnchor) {
+      setCoordSys('gcj02');
+      setLatStr(endAnchor[0].toFixed(6));
+      setLngStr(endAnchor[1].toFixed(6));
+      setEndLatStr(startAnchor[0].toFixed(6));
+      setEndLngStr(startAnchor[1].toFixed(6));
+      toast.push('已互换起点与终点坐标，按反方向规划路线', 'success');
+      return;
+    }
+    toast.push('请先绘制手绘轨迹，或同时设置起点与终点后再反转方向', 'warn');
+  };
+
+  const handleSelectFence = (idxStr: string) => {
+    setSelectedFenceIdx(idxStr);
+    const list = fencesData?.fences ?? [];
+    const chosen = list[Number(idxStr)];
+    if (!chosen) return;
+    setFence(chosen);
+    const ring = chosen.ringGcj && chosen.ringGcj.length >= 3 ? chosen.ringGcj : chosen.ring;
+    if (ring.length >= 3) {
+      const lat = ring.reduce((acc, p) => acc + p[0], 0) / ring.length;
+      const lng = ring.reduce((acc, p) => acc + p[1], 0) / ring.length;
+      setCoordSys('gcj02');
+      setLatStr(lat.toFixed(6));
+      setLngStr(lng.toFixed(6));
+      toast.push(`已定位到「${chosen.name}」中心`, 'info');
+    }
+  };
+
+  const handleFetchPoints = async () => {
+    setPointsLoading(true);
+    try {
+      const dist = Number(distance) || 2;
+      const res = await api.points({
+        lat: startAnchor?.[0],
+        lng: startAnchor?.[1],
+        distance: dist,
+      });
+      if (res.fence) setFence(res.fence);
+      setCheckpoints(res.points || []);
+      toast.push(`已获取 ${res.count} 个打卡点（锚点：${res.anchorFrom}）`, 'success');
+    } catch (err) {
+      toast.push(err instanceof Error ? err.message : '拉取围栏与点位失败', 'error');
+    } finally {
+      setPointsLoading(false);
+    }
+  };
+
+  const pickExecutionParams = (): { dist: number; dur: number } => {
+    const baseDist = Number(distance);
+    const dist = naturalJitter
+      ? Number((baseDist + 0.04 + Math.random() * 0.18).toFixed(2))
+      : baseDist;
+    const p1 = Number(paceMin);
+    const p2 = Number(paceMax);
+    let dur: number;
+    if (autoDur && dist > 0 && p1 > 0 && p2 >= p1) {
+      const pace = p1 + Math.random() * (p2 - p1);
+      dur = Number((pace * dist).toFixed(1));
+    } else {
+      dur = Number(duration);
+    }
+    return { dist, dur };
+  };
+
+  const buildPayload = (
+    distKm: number,
+    durMinutes: number,
+    startAtMs?: number,
+  ): Record<string, unknown> => {
+    const st = Number(sportType);
+    const body: Record<string, unknown> = {
+      distance: distKm,
+      duration: durMinutes,
+      runMode: st === 1 ? 1 : 2,
+      sportType: st,
+      mode: routeMode,
+      lane: Number(lane) || 1,
+      preferRoads: !noRoads,
+    };
+    if (altMin.trim() && altMax.trim()) {
+      body.altMin = Number(altMin);
+      body.altMax = Number(altMax);
+    }
+    if (steps.trim() && Number(steps) > 0) {
+      body.targetSteps = Number(steps);
+    }
+    if (startAnchor) {
+      body.centerLat = startAnchor[0];
+      body.centerLng = startAnchor[1];
+      body.coordSystem = 'gcj02';
+    }
+    if (endAnchor) {
+      body.endLat = endAnchor[0];
+      body.endLng = endAnchor[1];
+    }
+    if (routeMode === 'draw' && drawnPoints.length >= 2) {
+      body.customPath = drawnPoints;
+    }
+    if (startAtMs) {
+      body.startAtMs = startAtMs;
+    }
+    return body;
+  };
+
+  const handlePlan = async () => {
+    const { dist, dur } = pickExecutionParams();
+    if (!(dist > 0) || !(dur > 0)) {
+      toast.push('距离和时长必须是正数', 'warn');
+      return;
+    }
+    if (routeMode === 'draw' && drawnPoints.length < 2) {
+      toast.push('手绘模式请先在地图上点击绘制至少 2 个轨迹点', 'warn');
+      return;
+    }
+    setPlanLoading(true);
+    setRunResult(null);
+    try {
+      const res = await api.plan(buildPayload(dist, dur));
+      setPlanResult(res);
+      if (res.fence) setFence(res.fence);
+      if (res.checkpoints && res.checkpoints.length > 0) {
+        setCheckpoints(res.checkpoints);
+      }
+      setShowPreviewTrack(true);
+      toast.push(
+        res.blocked ? '轨迹已生成，但存在致命自检问题' : '轨迹生成完成，自检通过',
+        res.blocked ? 'warn' : 'success',
+      );
+    } catch (err) {
+      toast.push(err instanceof Error ? err.message : '生成轨迹失败', 'error');
+    } finally {
+      setPlanLoading(false);
+    }
+  };
+
+  const handleOpenConfirm = async () => {
+    const { dist, dur } = pickExecutionParams();
+    if (!(dist > 0) || !(dur > 0)) {
+      toast.push('距离和时长必须是正数', 'warn');
+      return;
+    }
+    if (routeMode === 'draw' && drawnPoints.length < 2) {
+      toast.push('手绘模式请先在地图上绘制路线', 'warn');
+      return;
+    }
+    let startPreview: StartTimePreview | null = null;
+    if (whenMode !== 'now') {
+      try {
+        startPreview = await api.startTimes({
+          mode: whenMode,
+          dur: String(Math.round(dur * 60)),
+          hhmm: atTime,
+          days: daysAgo,
+          minutes: agoMin,
+        });
+      } catch (err) {
+        toast.push(err instanceof Error ? err.message : '计算起跑时刻失败', 'error');
+        return;
+      }
+    }
+    setConfirmState({ dist, dur, startPreview });
+  };
+
+  const handleSubmitRun = async () => {
+    if (!confirmState) return;
+    setSubmitLoading(true);
+    try {
+      const res = await api.run(
+        buildPayload(confirmState.dist, confirmState.dur, confirmState.startPreview?.startMs),
+      );
+      setRunResult(res);
+      setConfirmState(null);
+      await queryClient.invalidateQueries();
+      toast.push(
+        res.submitted ? `提交成功！记录 ID：${res.recordId ?? '—'}` : '流程完成但未提交',
+        res.submitted ? 'success' : 'warn',
+      );
+    } catch (err) {
+      toast.push(err instanceof Error ? err.message : '提交失败', 'error');
+    } finally {
+      setSubmitLoading(false);
+    }
+  };
+
+  const handleMapClick = (lat: number, lng: number) => {
+    if (mapMode === 'pick-start') {
+      setCoordSys('gcj02');
+      setLatStr(lat.toFixed(6));
+      setLngStr(lng.toFixed(6));
+      setMapMode('none');
+      toast.push(`已选定起点：${lat.toFixed(5)}, ${lng.toFixed(5)}`, 'info');
+    } else if (mapMode === 'pick-end') {
+      setEndLatStr(lat.toFixed(6));
+      setEndLngStr(lng.toFixed(6));
+      setMapMode('none');
+      toast.push(`已选定终点：${lat.toFixed(5)}, ${lng.toFixed(5)}`, 'info');
+    } else if (mapMode === 'draw') {
+      setDrawnPoints((prev) => [...prev, [lat, lng]]);
+    } else if (mapMode === 'blocker') {
+      setActiveBlocker((prev) => [...prev, [lat, lng]]);
+    }
+  };
+
+  const handleSaveBlockers = async () => {
+    const next = activeBlocker.length >= 3 ? [...blockers, activeBlocker] : blockers;
+    try {
+      const res = await api.saveBlockers(next);
+      setBlockers(next);
+      setActiveBlocker([]);
+      setMapMode('none');
+      toast.push(`已保存 ${res.saved} 块建筑禁区`, 'success');
+    } catch (err) {
+      toast.push(err instanceof Error ? err.message : '保存禁区失败', 'error');
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      {/* Header */}
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h1 className="text-xl font-bold tracking-tight text-[var(--ink)]">刷跑中心</h1>
+          <p className="text-xs text-[var(--muted)]">
+            实时主体配速安全区预警 + 路线预设库 + 一键反向跑，先自检再提交
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button variant="outline" size="sm" onClick={() => void handleFetchPoints()} loading={pointsLoading}>
+            <Compass className="size-3.5" />
+            查围栏 / 点位
+          </Button>
+          <Button variant="primary" size="sm" onClick={() => void handlePlan()} loading={planLoading}>
+            <Sparkles className="size-3.5" />
+            生成并自检
+          </Button>
+          <Button variant="danger" size="sm" onClick={() => void handleOpenConfirm()}>
+            <Play className="size-3.5" />
+            提交成绩
+          </Button>
+        </div>
+      </div>
+
+      {/* Preset Bar */}
+      <Card className="flex flex-wrap items-center justify-between gap-2.5 px-4 py-3">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--ink)]">
+            <Bookmark className="size-3.5 text-[var(--brand)]" />
+            路线预设
+          </span>
+          <select
+            value={activePresetId}
+            onChange={(e) => handleLoadPreset(e.target.value)}
+            className="h-8 min-w-[180px] rounded-lg border border-[var(--border)] bg-[var(--subtle)]/60 px-2.5 text-xs text-[var(--ink)]"
+          >
+            <option value="">选择常用方案（共 {presets.length} 条）</option>
+            {presets.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name} · {p.distance}km ({p.mode === 'draw' ? '手绘' : p.mode === 'stadium' ? '操场' : '规划'})
+              </option>
+            ))}
+          </select>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              const cur = presets.find((p) => p.id === activePresetId);
+              setPresetName(cur ? cur.name : `${fence?.name || '校园路线'} ${distance}km`);
+              setPresetModalOpen(true);
+            }}
+          >
+            <Save className="size-3.5" />
+            存为预设
+          </Button>
+          {activePresetId && (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="text-[var(--danger-text)] hover:bg-[var(--danger-soft)]"
+              onClick={() => void handleDeletePreset()}
+            >
+              <Trash2 className="size-3.5" />
+              删除
+            </Button>
+          )}
+        </div>
+        <Button variant="outline" size="sm" onClick={handleReverseRoute}>
+          <ArrowLeftRight className="size-3.5" />
+          一键反向跑
+        </Button>
+      </Card>
+
+      {/* Main Split Workspace */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+        {/* Left Form */}
+        <Card className="space-y-4 p-5 lg:col-span-5">
+          {/* Sport Type & Route Mode */}
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="mb-1 block text-xs font-medium text-[var(--muted)]">跑法</label>
+              <select
+                value={sportType}
+                onChange={(e) => setSportType(e.target.value as '1' | '4')}
+                className="h-9 w-full rounded-xl border border-[var(--border)] bg-[var(--subtle)]/50 px-2.5 text-sm text-[var(--ink)]"
+              >
+                <option value="1">记分跑（校园跑）</option>
+                <option value="4">户外跑（自由跑）</option>
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-[var(--muted)]">路线模式</label>
+              <select
+                value={routeMode}
+                onChange={(e) => {
+                  const v = e.target.value as 'free' | 'stadium' | 'draw';
+                  setRouteMode(v);
+                  if (v === 'draw') setMapMode('draw');
+                  else if (mapMode === 'draw') setMapMode('none');
+                }}
+                className="h-9 w-full rounded-xl border border-[var(--border)] bg-[var(--subtle)]/50 px-2.5 text-sm text-[var(--ink)]"
+              >
+                <option value="free">自动规划（沿路/围栏）</option>
+                <option value="stadium">400m 标准操场绕圈</option>
+                <option value="draw">手绘自定义轨迹</option>
+              </select>
+            </div>
+          </div>
+
+          {/* Distance, Duration / Lane */}
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="mb-1 block text-xs font-medium text-[var(--muted)]">基准距离 (km)</label>
+              <input
+                type="number"
+                step="0.1"
+                min="0.5"
+                max="21"
+                value={distance}
+                onChange={(e) => setDistance(e.target.value)}
+                className="font-mono-num h-9 w-full rounded-xl border border-[var(--border)] bg-[var(--subtle)]/50 px-3 text-sm"
+              />
+            </div>
+            {routeMode === 'stadium' ? (
+              <div>
+                <label className="mb-1 block text-xs font-medium text-[var(--muted)]">跑道道次</label>
+                <select
+                  value={lane}
+                  onChange={(e) => setLane(e.target.value)}
+                  className="h-9 w-full rounded-xl border border-[var(--border)] bg-[var(--subtle)]/50 px-2.5 text-sm"
+                >
+                  {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
+                    <option key={n} value={n}>
+                      第 {n} 道
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : (
+              <div>
+                <label className="mb-1 block text-xs font-medium text-[var(--muted)]">
+                  时长 (分钟) {autoDur && <span className="text-[var(--brand-text)]">· 自动</span>}
+                </label>
+                <input
+                  type="number"
+                  step="0.5"
+                  min="3"
+                  max="180"
+                  value={autoDur ? computedDur : duration}
+                  readOnly={autoDur}
+                  onChange={(e) => setDuration(e.target.value)}
+                  className="font-mono-num h-9 w-full rounded-xl border border-[var(--border)] bg-[var(--subtle)]/50 px-3 text-sm read-only:opacity-70"
+                />
+              </div>
+            )}
+          </div>
+
+          {/* Pace Range & Live Safe Zone Meter */}
+          <div className="space-y-2.5 rounded-xl border border-[var(--border)] bg-[var(--subtle)]/40 p-3">
+            <div className="flex items-center justify-between text-xs">
+              <span className="inline-flex items-center gap-1.5 font-medium text-[var(--ink)]">
+                <Gauge className="size-3.5 text-[var(--brand)]" />
+                配速区间 (分/km)
+              </span>
+              <label className="flex cursor-pointer items-center gap-1.5 text-[var(--muted)]">
+                <input
+                  type="checkbox"
+                  checked={autoDur}
+                  onChange={(e) => setAutoDur(e.target.checked)}
+                />
+                自动推算时长
+              </label>
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                type="number"
+                step="0.1"
+                min="2"
+                max="12"
+                value={paceMin}
+                onChange={(e) => setPaceMin(e.target.value)}
+                className="font-mono-num h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 text-xs"
+              />
+              <span className="text-xs text-[var(--muted)]">~</span>
+              <input
+                type="number"
+                step="0.1"
+                min="2"
+                max="12"
+                value={paceMax}
+                onChange={(e) => setPaceMax(e.target.value)}
+                className="font-mono-num h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 text-xs"
+              />
+            </div>
+
+            {/* 实时主体配速安全区仪表 */}
+            {paceAnalysis && (
+              <div className="space-y-1.5 border-t border-[var(--border)] pt-2.5 text-[11px]">
+                <div className="flex items-center justify-between">
+                  <span className="text-[var(--muted)]">
+                    平均 <b className="font-mono-num text-[var(--ink)]">{fmtPaceSec(paceAnalysis.avgPaceSec)}</b> · 估算主体{' '}
+                    <b className="font-mono-num text-[var(--ink)]">{fmtPaceSec(paceAnalysis.bodyPaceSec)}</b>
+                  </span>
+                  <Badge
+                    tone={
+                      paceAnalysis.status === 'safe'
+                        ? 'success'
+                        : paceAnalysis.status === 'edge'
+                          ? 'warn'
+                          : 'danger'
+                    }
+                  >
+                    {paceAnalysis.status === 'safe'
+                      ? '安全区'
+                      : paceAnalysis.status === 'edge'
+                        ? '贴边易红'
+                        : '可能越界'}
+                  </Badge>
+                </div>
+                <div className="relative h-2 w-full overflow-hidden rounded-full bg-[var(--surface)] border border-[var(--border)]">
+                  {/* 5'00" ~ 10'00" 安全绿区 */}
+                  <div
+                    className="absolute top-0 bottom-0 bg-[var(--brand)]/25"
+                    style={{ left: '14.3%', right: '14.3%' }}
+                  />
+                  <div
+                    className={cn(
+                      'absolute top-0 bottom-0 w-2 -translate-x-1/2 rounded-full',
+                      paceAnalysis.status === 'safe'
+                        ? 'bg-[var(--brand)]'
+                        : paceAnalysis.status === 'edge'
+                          ? 'bg-[var(--warn)]'
+                          : 'bg-[var(--danger)]',
+                    )}
+                    style={{ left: `${paceAnalysis.pct}%` }}
+                  />
+                </div>
+                {paceAnalysis.status !== 'safe' && (
+                  <div className="flex items-center justify-between pt-0.5 text-[11px] text-[var(--warn-text)]">
+                    <span>扣掉起步窗口后主体配速偏贴边，建议留足余量</span>
+                    <button
+                      type="button"
+                      onClick={handleApplyRecommendedPace}
+                      className="cursor-pointer font-semibold text-[var(--brand-text)] hover:underline"
+                    >
+                      一键安全配速
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <label className="flex cursor-pointer items-center gap-2 border-t border-[var(--border)] pt-2 text-[11px] text-[var(--muted)]">
+              <input
+                type="checkbox"
+                checked={naturalJitter}
+                onChange={(e) => setNaturalJitter(e.target.checked)}
+              />
+              <Shuffle className="size-3 text-[var(--brand)]" />
+              开启自然浮动（自动微调 +0.04~0.22 km 防里程雷同）
+            </label>
+          </div>
+
+          {/* Altitude & Steps */}
+          <div className="grid grid-cols-3 gap-2.5">
+            <div>
+              <label className="mb-1 block text-[11px] text-[var(--muted)]">最低海拔 (m)</label>
+              <input
+                type="number"
+                placeholder="如 40"
+                value={altMin}
+                onChange={(e) => setAltMin(e.target.value)}
+                className="font-mono-num h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--subtle)]/50 px-2.5 text-xs"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] text-[var(--muted)]">最高海拔 (m)</label>
+              <input
+                type="number"
+                placeholder="如 60"
+                value={altMax}
+                onChange={(e) => setAltMax(e.target.value)}
+                className="font-mono-num h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--subtle)]/50 px-2.5 text-xs"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] text-[var(--muted)]">目标步数</label>
+              <input
+                type="number"
+                placeholder="自动推算"
+                value={steps}
+                onChange={(e) => setSteps(e.target.value)}
+                className="font-mono-num h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--subtle)]/50 px-2.5 text-xs"
+              />
+            </div>
+          </div>
+
+          {/* Start Time Mode */}
+          <div className="space-y-2 border-t border-[var(--border)] pt-3">
+            <div className="grid grid-cols-2 gap-2.5">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-[var(--muted)]">起跑时刻</label>
+                <select
+                  value={whenMode}
+                  onChange={(e) => setWhenMode(e.target.value as 'now' | 'at' | 'ago' | 'rand')}
+                  className="h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--subtle)]/50 px-2 text-xs"
+                >
+                  <option value="now">现在开始</option>
+                  <option value="at">指定时刻</option>
+                  <option value="ago">N 分钟前</option>
+                  <option value="rand">当天随机</option>
+                </select>
+              </div>
+              {whenMode === 'at' && (
+                <div>
+                  <label className="mb-1 block text-xs text-[var(--muted)]">时刻</label>
+                  <input
+                    type="time"
+                    value={atTime}
+                    onChange={(e) => setAtTime(e.target.value)}
+                    className="h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--subtle)]/50 px-2 text-xs"
+                  />
+                </div>
+              )}
+              {whenMode === 'ago' && (
+                <div>
+                  <label className="mb-1 block text-xs text-[var(--muted)]">分钟前</label>
+                  <input
+                    type="number"
+                    min="1"
+                    max="4320"
+                    value={agoMin}
+                    onChange={(e) => setAgoMin(e.target.value)}
+                    className="h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--subtle)]/50 px-2 text-xs"
+                  />
+                </div>
+              )}
+              {(whenMode === 'at' || whenMode === 'rand') && (
+                <div>
+                  <label className="mb-1 block text-xs text-[var(--muted)]">几天前 (0=今天)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    max="3"
+                    value={daysAgo}
+                    onChange={(e) => setDaysAgo(e.target.value)}
+                    className="h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--subtle)]/50 px-2 text-xs"
+                  />
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Campus & Anchor Coordinates */}
+          <div className="space-y-2.5 border-t border-[var(--border)] pt-3">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-medium text-[var(--ink)]">校区与定位锚点</span>
+              <select
+                value={coordSys}
+                onChange={(e) => setCoordSys(e.target.value as 'gcj02' | 'bd09' | 'wgs84')}
+                className="h-7 rounded-lg border border-[var(--border)] bg-[var(--subtle)]/60 px-2 text-[11px]"
+              >
+                <option value="gcj02">高德 / 腾讯 GCJ-02</option>
+                <option value="bd09">百度 BD-09</option>
+                <option value="wgs84">GPS WGS-84</option>
+              </select>
+            </div>
+
+            {(fencesData?.fences?.length ?? 0) > 0 && (
+              <select
+                value={selectedFenceIdx}
+                onChange={(e) => handleSelectFence(e.target.value)}
+                className="h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--subtle)]/50 px-2.5 text-xs"
+              >
+                <option value="">切换校区 / 场地围栏 ({fencesData?.fences.length} 个)</option>
+                {fencesData?.fences.map((f, i) => (
+                  <option key={`${f.name}-${i}`} value={String(i)}>
+                    {f.name}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            <div className="grid grid-cols-2 gap-2">
+              <input
+                type="number"
+                step="0.000001"
+                placeholder="起点纬度（留空=围栏中心）"
+                value={latStr}
+                onChange={(e) => setLatStr(e.target.value)}
+                className="font-mono-num h-8 rounded-lg border border-[var(--border)] bg-[var(--subtle)]/50 px-2.5 text-xs"
+              />
+              <input
+                type="number"
+                step="0.000001"
+                placeholder="起点经度"
+                value={lngStr}
+                onChange={(e) => setLngStr(e.target.value)}
+                className="font-mono-num h-8 rounded-lg border border-[var(--border)] bg-[var(--subtle)]/50 px-2.5 text-xs"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <input
+                type="number"
+                step="0.000001"
+                placeholder="终点纬度（留空=闭环回起点）"
+                value={endLatStr}
+                onChange={(e) => setEndLatStr(e.target.value)}
+                className="font-mono-num h-8 rounded-lg border border-[var(--border)] bg-[var(--subtle)]/50 px-2.5 text-xs"
+              />
+              <input
+                type="number"
+                step="0.000001"
+                placeholder="终点经度"
+                value={endLngStr}
+                onChange={(e) => setEndLngStr(e.target.value)}
+                className="font-mono-num h-8 rounded-lg border border-[var(--border)] bg-[var(--subtle)]/50 px-2.5 text-xs"
+              />
+            </div>
+
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-[var(--muted)]">
+              <input
+                type="checkbox"
+                checked={noRoads}
+                onChange={(e) => setNoRoads(e.target.checked)}
+              />
+              纯几何模式（跳过 OSM 路网与高德瓦片识别，网络慢时勾选）
+            </label>
+          </div>
+        </Card>
+
+        {/* Right Map Workspace */}
+        <Card className="flex flex-col p-4 lg:col-span-7">
+          {/* Map Toolbar */}
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                variant={mapMode === 'pick-start' ? 'brand' : 'outline'}
+                size="sm"
+                onClick={() => setMapMode(mapMode === 'pick-start' ? 'none' : 'pick-start')}
+              >
+                <Crosshair className="size-3.5" />
+                点选起点
+              </Button>
+              <Button
+                variant={mapMode === 'pick-end' ? 'brand' : 'outline'}
+                size="sm"
+                onClick={() => setMapMode(mapMode === 'pick-end' ? 'none' : 'pick-end')}
+              >
+                <Flag className="size-3.5" />
+                点选终点
+              </Button>
+              <Button
+                variant={mapMode === 'draw' ? 'brand' : 'outline'}
+                size="sm"
+                onClick={() => {
+                  const next = mapMode === 'draw' ? 'none' : 'draw';
+                  setMapMode(next);
+                  if (next === 'draw') setRouteMode('draw');
+                }}
+              >
+                <Pencil className="size-3.5" />
+                手绘轨迹
+              </Button>
+              <Button
+                variant={mapMode === 'blocker' ? 'brand' : 'outline'}
+                size="sm"
+                onClick={() => setMapMode(mapMode === 'blocker' ? 'none' : 'blocker')}
+              >
+                <Layers className="size-3.5" />
+                画禁区
+              </Button>
+            </div>
+
+            <label className="flex cursor-pointer items-center gap-1.5 text-xs text-[var(--muted)]">
+              <input
+                type="checkbox"
+                checked={showPreviewTrack}
+                onChange={(e) => setShowPreviewTrack(e.target.checked)}
+              />
+              显示预览轨迹
+            </label>
+          </div>
+
+          {mapMode === 'draw' && (
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--warn-border)] bg-[var(--warn-soft)] px-3 py-2 text-xs text-[var(--warn-text)]">
+              <span>
+                在地图上逐点点击绘制路线 · 已绘 <b>{drawnPoints.length}</b> 点 · 约{' '}
+                <b className="font-mono-num">{(drawnLengthM / 1000).toFixed(2)} km</b>
+              </span>
+              <div className="flex items-center gap-1.5">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setDrawnPoints((p) => p.slice(0, -1))}
+                  disabled={drawnPoints.length === 0}
+                >
+                  <RotateCcw className="size-3" />
+                  撤销
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setDrawnPoints([])}
+                  disabled={drawnPoints.length === 0}
+                >
+                  <Trash2 className="size-3" />
+                  清空
+                </Button>
+              </div>
+            </div>
+          )}
+
+          {mapMode === 'blocker' && (
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--danger-text)]">
+              <span>
+                点击地图勾勒建筑轮廓（≥3 点闭合），当前多边形 <b>{activeBlocker.length}</b> 点 · 已存{' '}
+                <b>{blockers.length}</b> 块
+              </span>
+              <div className="flex items-center gap-1.5">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setActiveBlocker((p) => p.slice(0, -1))}
+                >
+                  <Eraser className="size-3" />
+                  撤点
+                </Button>
+                <Button variant="primary" size="sm" onClick={() => void handleSaveBlockers()}>
+                  <Save className="size-3" />
+                  保存禁区
+                </Button>
+              </div>
+            </div>
+          )}
+
+          <LeafletMap
+            heightClass="h-[500px] flex-1 min-h-[400px]"
+            fence={fence}
+            checkpoints={checkpoints}
+            track={planResult?.coords ?? []}
+            showTrack={showPreviewTrack}
+            startAnchor={startAnchor}
+            endAnchor={endAnchor}
+            drawnPoints={drawnPoints}
+            blockers={blockers}
+            activeBlocker={activeBlocker}
+            interactionMode={mapMode}
+            onMapClick={handleMapClick}
+          />
+
+          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--muted)]">
+            <span className="inline-flex items-center gap-1">
+              <MapPin className="size-3" />
+              {fence ? `当前围栏：${fence.name}` : '未加载围栏（点右上角「查围栏/点位」获取）'}
+            </span>
+            <span>绿色=围栏/起点 · 橙色=必经打卡点 · 蓝色=合成轨迹</span>
+          </div>
+        </Card>
+      </div>
+
+      {/* Preflight / Plan Result */}
+      {planResult && (
+        <Card className="p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="size-4 text-[var(--brand)]" />
+              <h2 className="text-sm font-semibold text-[var(--ink)]">提交前自检报告</h2>
+              <Badge tone={planResult.blocked ? 'danger' : 'success'}>
+                {planResult.blocked ? '存在致命阻断' : '自检通过'}
+              </Badge>
+              <Badge tone="neutral">{planResult.issueSummary}</Badge>
+            </div>
+            {planResult.policy && (
+              <span className="font-mono-num text-xs text-[var(--muted)]">
+                规则最小里程 {planResult.policy.minDistance}m · 有效时长 {planResult.policy.validTime}s
+              </span>
+            )}
+          </div>
+
+          <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-6">
+            <div className="rounded-xl bg-[var(--subtle)]/60 p-3">
+              <div className="text-[11px] text-[var(--muted)]">实际里程</div>
+              <div className="font-mono-num mt-1 text-base font-bold text-[var(--ink)]">
+                {planResult.actualLength} m
+              </div>
+            </div>
+            <div className="rounded-xl bg-[var(--subtle)]/60 p-3">
+              <div className="text-[11px] text-[var(--muted)]">轨迹点数</div>
+              <div className="font-mono-num mt-1 text-base font-bold text-[var(--ink)]">
+                {planResult.pointCount}
+              </div>
+            </div>
+            <div className="rounded-xl bg-[var(--subtle)]/60 p-3">
+              <div className="text-[11px] text-[var(--muted)]">平均步频</div>
+              <div className="font-mono-num mt-1 text-base font-bold text-[var(--ink)]">
+                {(planResult.avgCadence ?? 0).toFixed(1)}
+              </div>
+            </div>
+            <div className="rounded-xl bg-[var(--subtle)]/60 p-3">
+              <div className="text-[11px] text-[var(--muted)]">10 秒分桶</div>
+              <div className="font-mono-num mt-1 text-base font-bold text-[var(--ink)]">
+                {planResult.bucketCount}
+              </div>
+            </div>
+            <div className="rounded-xl bg-[var(--subtle)]/60 p-3">
+              <div className="text-[11px] text-[var(--muted)]">步频自相关 r₁</div>
+              <div className="font-mono-num mt-1 text-base font-bold text-[var(--ink)]">
+                {planResult.autocorr !== undefined ? planResult.autocorr.toFixed(3) : '—'}
+              </div>
+            </div>
+            <div className="rounded-xl bg-[var(--subtle)]/60 p-3">
+              <div className="text-[11px] text-[var(--muted)]">打卡点命中</div>
+              <div className="font-mono-num mt-1 text-base font-bold text-[var(--ink)]">
+                {planResult.checkpointTotal != null
+                  ? `${planResult.checkpointPassed ?? 0} / ${planResult.checkpointTotal}`
+                  : '无要求'}
+              </div>
+            </div>
+          </div>
+
+          {planResult.issues && planResult.issues.length > 0 && (
+            <div className="mt-4 space-y-2">
+              {planResult.issues.map((item, idx) => {
+                const isObj = typeof item === 'object' && item !== null;
+                const sev = isObj ? item.severity : 'warn';
+                const text = isObj
+                  ? `${item.code ? `[${item.code}] ` : ''}${item.message || ''}`
+                  : String(item);
+                const fatal = sev === 'fatal';
+                return (
+                  <div
+                    key={idx}
+                    className={cn(
+                      'flex items-start gap-2 rounded-xl border px-3 py-2 text-xs',
+                      fatal
+                        ? 'border-[var(--danger-border)] bg-[var(--danger-soft)] text-[var(--danger-text)]'
+                        : 'border-[var(--warn-border)] bg-[var(--warn-soft)] text-[var(--warn-text)]',
+                    )}
+                  >
+                    {fatal ? (
+                      <XCircle className="mt-0.5 size-3.5 shrink-0" />
+                    ) : (
+                      <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+                    )}
+                    <span>{text}</span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {planResult.logs && planResult.logs.length > 0 && (
+            <details className="mt-4">
+              <summary className="cursor-pointer text-xs font-medium text-[var(--muted)] hover:text-[var(--ink)]">
+                查看生成日志（{planResult.logs.length} 条）
+              </summary>
+              <pre className="font-mono-num mt-2 max-h-56 overflow-y-auto rounded-xl bg-[var(--subtle)] p-3 text-[11px] whitespace-pre-wrap text-[var(--ink)]">
+                {planResult.logs.join('\n')}
+              </pre>
+            </details>
+          )}
+        </Card>
+      )}
+
+      {/* Submit Result */}
+      {runResult && (
+        <Card className="border-[var(--brand-border)] p-5">
+          <div className="flex items-center gap-2 text-sm font-semibold text-[var(--brand-text)]">
+            <CheckCircle2 className="size-4" />
+            {runResult.submitted ? '成绩提交成功' : '提交流程结束'}
+          </div>
+          <div className="font-mono-num mt-3 grid grid-cols-2 gap-3 text-xs sm:grid-cols-5">
+            <div>
+              <span className="text-[var(--muted)]">记录 ID</span>
+              <div className="font-semibold text-[var(--ink)]">{runResult.recordId ?? '—'}</div>
+            </div>
+            <div>
+              <span className="text-[var(--muted)]">里程</span>
+              <div className="font-semibold text-[var(--ink)]">{runResult.distance} m</div>
+            </div>
+            <div>
+              <span className="text-[var(--muted)]">步数</span>
+              <div className="font-semibold text-[var(--ink)]">{runResult.steps}</div>
+            </div>
+            <div>
+              <span className="text-[var(--muted)]">平均步频</span>
+              <div className="font-semibold text-[var(--ink)]">
+                {(runResult.cadence || 0).toFixed(1)} 步/分
+              </div>
+            </div>
+            <div>
+              <span className="text-[var(--muted)]">OBS 明细</span>
+              <div className="font-semibold text-[var(--ink)]">{runResult.obsKeys ?? 0} 个 key</div>
+            </div>
+          </div>
+          {runResult.logs && runResult.logs.length > 0 && (
+            <pre className="font-mono-num mt-3 max-h-60 overflow-y-auto rounded-xl bg-[var(--subtle)] p-3 text-[11px] whitespace-pre-wrap text-[var(--ink)]">
+              {runResult.logs.join('\n')}
+            </pre>
+          )}
+        </Card>
+      )}
+
+      {/* Save Preset Modal */}
+      <Modal
+        open={presetModalOpen}
+        onClose={() => setPresetModalOpen(false)}
+        title="保存为常用路线预设"
+        description="保存当前跑法、距离、配速区间、海拔、起终点与手绘轨迹，下次一键加载。"
+      >
+        <div className="space-y-4">
+          <div>
+            <label className="mb-1 block text-xs font-medium text-[var(--muted)]">预设名称</label>
+            <input
+              value={presetName}
+              onChange={(e) => setPresetName(e.target.value)}
+              placeholder="如：东区操场 2km / 南门环线"
+              autoFocus
+              className="h-9 w-full rounded-xl border border-[var(--border)] bg-[var(--subtle)]/50 px-3 text-sm text-[var(--ink)] focus:border-[var(--brand)] focus:outline-none"
+            />
+          </div>
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" size="sm" onClick={() => setPresetModalOpen(false)}>
+              取消
+            </Button>
+            <Button variant="primary" size="sm" loading={presetSaving} onClick={() => void handleSavePreset()}>
+              保存预设
+            </Button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Confirm Submit Modal */}
+      <Modal
+        open={confirmState !== null}
+        onClose={() => setConfirmState(null)}
+        title="确认正式提交跑步成绩"
+        description="提交会直接写入官方账号并进入 10 分钟静默窗口，请核对最终参数。"
+      >
+        {confirmState && (
+          <div className="space-y-4 text-xs">
+            <div className="space-y-2 rounded-xl border border-[var(--border)] bg-[var(--subtle)]/50 p-3.5">
+              <div className="flex justify-between">
+                <span className="text-[var(--muted)]">跑法</span>
+                <span className="font-medium text-[var(--ink)]">
+                  {sportType === '1' ? '记分跑（校园跑）' : '户外跑（自由跑）'}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-[var(--muted)]">最终里程 / 时长</span>
+                <span className="font-mono-num font-medium text-[var(--ink)]">
+                  {confirmState.dist} km / {confirmState.dur} 分钟
+                  {naturalJitter && '（已自然浮动）'}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-[var(--muted)]">时间窗口</span>
+                <span className="font-mono-num font-medium text-[var(--ink)]">
+                  {confirmState.startPreview
+                    ? `${confirmState.startPreview.startText} ~ ${confirmState.startPreview.stopText}`
+                    : '现在开始'}
+                </span>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2">
+              <Button variant="outline" size="sm" onClick={() => setConfirmState(null)}>
+                取消
+              </Button>
+              <Button
+                variant="danger"
+                size="sm"
+                loading={submitLoading}
+                onClick={() => void handleSubmitRun()}
+              >
+                确认提交
+              </Button>
+            </div>
+          </div>
+        )}
+      </Modal>
+    </div>
+  );
+}

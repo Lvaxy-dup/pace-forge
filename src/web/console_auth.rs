@@ -1,4 +1,54 @@
-//! 控制台口令与来源校验：口令读取、常量时间比较、Origin/Host 一致性、loopback 判定。
+//! 控制台口令与来源校验：口令读取、常量时间比较、Host 防 DNS Rebinding、
+//! 口令防爆破限流、Origin/Host 一致性、loopback 判定。
+
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// 口令失败限流窗口：单 IP 在 60 秒内最多容忍 10 次失败，超限回 429。
+const AUTH_WINDOW: Duration = Duration::from_secs(60);
+const AUTH_MAX_FAILS: usize = 10;
+
+static AUTH_FAILS: OnceLock<Mutex<HashMap<String, Vec<Instant>>>> = OnceLock::new();
+
+fn auth_fail_slot() -> &'static Mutex<HashMap<String, Vec<Instant>>> {
+    AUTH_FAILS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn check_auth_rate_limit(remote: &str) -> bool {
+    let now = Instant::now();
+    let mut map = auth_fail_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(times) = map.get_mut(remote) else {
+        return true;
+    };
+    times.retain(|t| now.duration_since(*t) < AUTH_WINDOW);
+    times.len() < AUTH_MAX_FAILS
+}
+
+fn record_auth_failure(remote: &str) {
+    let now = Instant::now();
+    let mut map = auth_fail_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if map.len() > 256 {
+        map.retain(|_, v| {
+            v.retain(|t| now.duration_since(*t) < AUTH_WINDOW);
+            !v.is_empty()
+        });
+    }
+    let times = map.entry(remote.to_string()).or_default();
+    times.retain(|t| now.duration_since(*t) < AUTH_WINDOW);
+    times.push(now);
+}
+
+fn clear_auth_failures(remote: &str) {
+    let mut map = auth_fail_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.remove(remote);
+}
 
 /// 启动 Web 控制台。
 /// 控制台口令。配置 `server.token`（env `PACE_FORGE_TOKEN`）后，受保护的
@@ -33,6 +83,23 @@ pub(super) fn is_loopback(remote: &str) -> bool {
     r.starts_with("127.") || r == "::1"
 }
 
+/// 校验 HTTP `Host` 头是否为本机回环地址（防 DNS Rebinding 绕过）。
+///
+/// 攻击者可将 `evil.example` 解析到 `127.0.0.1`，此时 TCP 来源 IP 也是回环，
+/// 且 `Origin` 与 `Host` 一致；必须在无口令模式下把非本机 Host 拦掉。
+pub(super) fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim();
+    if h.is_empty() {
+        return false;
+    }
+    let bare = if let Some(rest) = h.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        h.split(':').next().unwrap_or("")
+    };
+    bare.eq_ignore_ascii_case("localhost") || is_loopback(bare)
+}
+
 /// 口令比较，走常量时间。
 ///
 /// 直接 `==` 在第一个不同的字节就返回，同网段攻击者能从响应时间差里逐字节
@@ -59,33 +126,52 @@ pub(super) fn check_auth(
     if path == "/api/health" {
         return Ok(());
     }
+    let remote = request
+        .remote_addr()
+        .map(|a| a.ip().to_string())
+        .unwrap_or_default();
     if let Some(want) = token {
+        if !check_auth_rate_limit(&remote) {
+            return Err((429, "口令错误次数过多，请 1 分钟后再试".into()));
+        }
         let got = request
             .headers()
             .iter()
             .find(|h| h.field.equiv("X-Pace-Token"))
             .map_or("", |h| h.value.as_str());
         if ct_eq(got, want) {
+            clear_auth_failures(&remote);
             Ok(())
         } else {
+            if !got.is_empty() {
+                record_auth_failure(&remote);
+            }
             Err((401, "缺少或错误的口令（X-Pace-Token）".into()))
         }
     } else {
-        let remote = request
-            .remote_addr()
-            .map(|a| a.ip().to_string())
-            .unwrap_or_default();
-        if is_loopback(&remote) {
-            Ok(())
-        } else {
-            Err((
+        if !is_loopback(&remote) {
+            return Err((
                 403,
                 format!(
                     "拒绝来自 {remote} 的访问：控制台默认只允许本机，\
                      远程使用请设置 PACE_FORGE_TOKEN 并在请求头带 X-Pace-Token"
                 ),
-            ))
+            ));
         }
+        let host = request
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv("Host"))
+            .map(|h| h.value.as_str());
+        if let Some(h) = host
+            && !is_loopback_host(h)
+        {
+            return Err((
+                403,
+                format!("拒绝非法 Host 头（{h}）：本地模式下仅允许 localhost / 127.0.0.1 / [::1]"),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -107,6 +193,7 @@ pub(super) fn origin_matches_host(origin: Option<&str>, host: Option<&str>) -> b
 #[cfg(test)]
 mod tests {
     use super::is_loopback;
+    use super::is_loopback_host;
     use super::origin_matches_host;
     use super::{check_auth, ct_eq};
     use tiny_http::{Header, Request, TestRequest};
@@ -131,6 +218,28 @@ mod tests {
         ));
         // 有 Origin 却没有 Host —— 不认
         assert!(!origin_matches_host(Some("http://127.0.0.1:9999"), None));
+    }
+
+    #[test]
+    fn loopback_host_blocks_dns_rebinding() {
+        for ok in [
+            "127.0.0.1",
+            "127.0.0.1:9999",
+            "localhost",
+            "LOCALHOST:9999",
+            "[::1]:9999",
+            "[::1]",
+        ] {
+            assert!(is_loopback_host(ok), "{ok} 应为合法本机 Host");
+        }
+        for bad in ["evil.example:9999", "192.168.1.10:9999", ""] {
+            assert!(!is_loopback_host(bad), "{bad} 不该通过本机 Host 校验");
+        }
+        let rebind: Request = TestRequest::new()
+            .with_path("/api/accounts")
+            .with_header(Header::from_bytes("Host", "evil.example:9999").unwrap())
+            .into();
+        assert_eq!(check_auth(&rebind, None).unwrap_err().0, 403);
     }
 
     // ---- merged from former `mod loopback_tests` ----
