@@ -155,12 +155,53 @@ export function RunStudioPage() {
     return { avgPaceSec, bodyPaceSec, status, minMargin, pct, startupSec };
   }, [distance, computedDur]);
 
+  const coordSwapped = useMemo(() => {
+    const a = Number(latStr);
+    const b = Number(lngStr);
+    return (
+      Boolean(latStr.trim() && lngStr.trim()) &&
+      Number.isFinite(a) &&
+      Number.isFinite(b) &&
+      a > 60 &&
+      b > 0 &&
+      b < 60
+    );
+  }, [latStr, lngStr]);
+
   const startAnchor = useMemo<CoordLatLng | null>(() => {
     const a = Number(latStr);
     const b = Number(lngStr);
     if (!latStr.trim() || !lngStr.trim() || !Number.isFinite(a) || !Number.isFinite(b)) return null;
+    if (a < -90 || a > 90 || b < -180 || b > 180) return null;
     return toGcj02(a, b, coordSys);
   }, [latStr, lngStr, coordSys]);
+
+  const handleSmartCoordInput = (raw: string, field: 'lat' | 'lng') => {
+    // 支持直接粘贴高德/百度「117.20,34.22」或「34.22, 117.20」自动拆分
+    const parts = raw
+      .trim()
+      .split(/[,，\s]+/)
+      .filter(Boolean);
+    if (parts.length === 2) {
+      const n1 = Number(parts[0]);
+      const n2 = Number(parts[1]);
+      if (Number.isFinite(n1) && Number.isFinite(n2)) {
+        // 中国区域：纬度约 3~54，经度约 73~136；如果第一个数 > 60 且第二个数 < 60，说明是「经度,纬度」顺序
+        if (n1 > 60 && n2 > 0 && n2 < 60) {
+          setLatStr(parts[1]);
+          setLngStr(parts[0]);
+          toast.push(`已自动按「纬度, 经度」填入：纬度 ${parts[1]}，经度 ${parts[0]}`, 'info');
+          return;
+        }
+        setLatStr(parts[0]);
+        setLngStr(parts[1]);
+        toast.push(`已自动拆分填入：纬度 ${parts[0]}，经度 ${parts[1]}`, 'info');
+        return;
+      }
+    }
+    if (field === 'lat') setLatStr(raw);
+    else setLngStr(raw);
+  };
 
   const endAnchor = useMemo<CoordLatLng | null>(() => {
     const a = Number(endLatStr);
@@ -290,6 +331,10 @@ export function RunStudioPage() {
   };
 
   const handleFetchPoints = async () => {
+    if (coordSwapped) {
+      toast.push('起点经纬度似乎填反了（纬度应在 3~54，经度在 73~136），请先点「一键互换」', 'warn');
+      return;
+    }
     setPointsLoading(true);
     try {
       const dist = Number(distance) || 2;
@@ -345,12 +390,12 @@ export function RunStudioPage() {
       body.altMax = Number(altMax);
     }
     if (steps.trim() && Number(steps) > 0) {
-      body.targetSteps = Number(steps);
+      body.steps = Number(steps);
     }
     if (startAnchor) {
-      body.centerLat = startAnchor[0];
-      body.centerLng = startAnchor[1];
-      body.coordSystem = 'gcj02';
+      body.lat = startAnchor[0];
+      body.lng = startAnchor[1];
+      body.coord = 'gcj02';
     }
     if (endAnchor) {
       body.endLat = endAnchor[0];
@@ -366,6 +411,10 @@ export function RunStudioPage() {
   };
 
   const handlePlan = async () => {
+    if (coordSwapped) {
+      toast.push('起点经纬度填反了（纬度应在 3~54，经度在 73~136），请先点「一键互换」', 'warn');
+      return;
+    }
     const { dist, dur } = pickExecutionParams();
     if (!(dist > 0) || !(dur > 0)) {
       toast.push('距离和时长必须是正数', 'warn');
@@ -380,6 +429,10 @@ export function RunStudioPage() {
     try {
       const res = await api.plan(buildPayload(dist, dur));
       setPlanResult(res);
+      if (res.ok === false) {
+        toast.push(res.error || '轨迹生成失败，请查看下方日志', 'error');
+        return;
+      }
       if (res.fence) setFence(res.fence);
       if (res.checkpoints && res.checkpoints.length > 0) {
         setCheckpoints(res.checkpoints);
@@ -397,6 +450,10 @@ export function RunStudioPage() {
   };
 
   const handleOpenConfirm = async () => {
+    if (coordSwapped) {
+      toast.push('起点经纬度填反了（纬度应在 3~54，经度在 73~136），请先点「一键互换」', 'warn');
+      return;
+    }
     const { dist, dur } = pickExecutionParams();
     if (!(dist > 0) || !(dur > 0)) {
       toast.push('距离和时长必须是正数', 'warn');
@@ -863,41 +920,79 @@ export function RunStudioPage() {
             )}
 
             <div className="grid grid-cols-2 gap-2">
-              <input
-                type="number"
-                step="0.000001"
-                placeholder="起点纬度（留空=围栏中心）"
-                value={latStr}
-                onChange={(e) => setLatStr(e.target.value)}
-                className="font-mono-num h-8 rounded-lg border border-[var(--border)] bg-[var(--subtle)]/50 px-2.5 text-xs"
-              />
-              <input
-                type="number"
-                step="0.000001"
-                placeholder="起点经度"
-                value={lngStr}
-                onChange={(e) => setLngStr(e.target.value)}
-                className="font-mono-num h-8 rounded-lg border border-[var(--border)] bg-[var(--subtle)]/50 px-2.5 text-xs"
-              />
+              <div>
+                <label className="mb-1 block text-[11px] text-[var(--muted)]">起点纬度 (lat)</label>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  placeholder="如 34.22（支持粘贴 经,纬）"
+                  value={latStr}
+                  onChange={(e) => handleSmartCoordInput(e.target.value, 'lat')}
+                  className={cn(
+                    'font-mono-num h-8 w-full rounded-lg border bg-[var(--subtle)]/50 px-2.5 text-xs',
+                    coordSwapped ? 'border-[var(--danger)]' : 'border-[var(--border)]',
+                  )}
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-[var(--muted)]">起点经度 (lng)</label>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  placeholder="如 117.20"
+                  value={lngStr}
+                  onChange={(e) => handleSmartCoordInput(e.target.value, 'lng')}
+                  className={cn(
+                    'font-mono-num h-8 w-full rounded-lg border bg-[var(--subtle)]/50 px-2.5 text-xs',
+                    coordSwapped ? 'border-[var(--danger)]' : 'border-[var(--border)]',
+                  )}
+                />
+              </div>
             </div>
 
+            {coordSwapped && (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--danger-border)] bg-[var(--danger-soft)] px-2.5 py-1.5 text-[11px] text-[var(--danger-text)]">
+                <span>检测到经纬度顺序写反了（高德复制的是「经度,纬度」）</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const oldLat = latStr;
+                    setLatStr(lngStr);
+                    setLngStr(oldLat);
+                    toast.push('已互换为「纬度 / 经度」正确顺序', 'success');
+                  }}
+                  className="shrink-0 cursor-pointer font-semibold underline"
+                >
+                  一键互换
+                </button>
+              </div>
+            )}
+
             <div className="grid grid-cols-2 gap-2">
-              <input
-                type="number"
-                step="0.000001"
-                placeholder="终点纬度（留空=闭环回起点）"
-                value={endLatStr}
-                onChange={(e) => setEndLatStr(e.target.value)}
-                className="font-mono-num h-8 rounded-lg border border-[var(--border)] bg-[var(--subtle)]/50 px-2.5 text-xs"
-              />
-              <input
-                type="number"
-                step="0.000001"
-                placeholder="终点经度"
-                value={endLngStr}
-                onChange={(e) => setEndLngStr(e.target.value)}
-                className="font-mono-num h-8 rounded-lg border border-[var(--border)] bg-[var(--subtle)]/50 px-2.5 text-xs"
-              />
+              <div>
+                <label className="mb-1 block text-[11px] text-[var(--muted)]">
+                  终点纬度（可选，留空=回起点）
+                </label>
+                <input
+                  type="number"
+                  step="0.000001"
+                  placeholder="留空=闭环回起点"
+                  value={endLatStr}
+                  onChange={(e) => setEndLatStr(e.target.value)}
+                  className="font-mono-num h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--subtle)]/50 px-2.5 text-xs"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-[var(--muted)]">终点经度（可选）</label>
+                <input
+                  type="number"
+                  step="0.000001"
+                  placeholder="留空=闭环回起点"
+                  value={endLngStr}
+                  onChange={(e) => setEndLngStr(e.target.value)}
+                  className="font-mono-num h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--subtle)]/50 px-2.5 text-xs"
+                />
+              </div>
             </div>
 
             <label className="flex cursor-pointer items-center gap-2 text-xs text-[var(--muted)]">
@@ -1044,103 +1139,124 @@ export function RunStudioPage() {
       {/* Preflight / Plan Result */}
       {planResult && (
         <Card className="p-5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <ShieldCheck className="size-4 text-[var(--brand)]" />
-              <h2 className="text-sm font-semibold text-[var(--ink)]">提交前自检报告</h2>
-              <Badge tone={planResult.blocked ? 'danger' : 'success'}>
-                {planResult.blocked ? '存在致命阻断' : '自检通过'}
-              </Badge>
-              <Badge tone="neutral">{planResult.issueSummary}</Badge>
+          {planResult.ok === false ? (
+            <div className="space-y-3">
+              <div className="flex items-start gap-2 rounded-xl border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3 py-2.5 text-xs text-[var(--danger-text)]">
+                <XCircle className="mt-0.5 size-4 shrink-0" />
+                <div>
+                  <div className="font-semibold">轨迹规划未完成</div>
+                  <div className="mt-0.5">{planResult.error || '服务端流程返回失败'}</div>
+                </div>
+              </div>
+              {planResult.logs && planResult.logs.length > 0 && (
+                <pre className="font-mono-num max-h-56 overflow-y-auto rounded-xl bg-[var(--subtle)] p-3 text-[11px] whitespace-pre-wrap text-[var(--ink)]">
+                  {planResult.logs.join('\n')}
+                </pre>
+              )}
             </div>
-            {planResult.policy && (
-              <span className="font-mono-num text-xs text-[var(--muted)]">
-                规则最小里程 {planResult.policy.minDistance}m · 有效时长 {planResult.policy.validTime}s
-              </span>
-            )}
-          </div>
+          ) : (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <ShieldCheck className="size-4 text-[var(--brand)]" />
+                  <h2 className="text-sm font-semibold text-[var(--ink)]">提交前自检报告</h2>
+                  <Badge tone={planResult.blocked ? 'danger' : 'success'}>
+                    {planResult.blocked ? '存在致命阻断' : '自检通过'}
+                  </Badge>
+                  {planResult.issueSummary && <Badge tone="neutral">{planResult.issueSummary}</Badge>}
+                </div>
+                {planResult.policy && (
+                  <span className="font-mono-num text-xs text-[var(--muted)]">
+                    规则最小里程 {planResult.policy.minDistance}m · 有效时长 {planResult.policy.validTime}s
+                  </span>
+                )}
+              </div>
 
-          <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-6">
-            <div className="rounded-xl bg-[var(--subtle)]/60 p-3">
-              <div className="text-[11px] text-[var(--muted)]">实际里程</div>
-              <div className="font-mono-num mt-1 text-base font-bold text-[var(--ink)]">
-                {planResult.actualLength} m
-              </div>
-            </div>
-            <div className="rounded-xl bg-[var(--subtle)]/60 p-3">
-              <div className="text-[11px] text-[var(--muted)]">轨迹点数</div>
-              <div className="font-mono-num mt-1 text-base font-bold text-[var(--ink)]">
-                {planResult.pointCount}
-              </div>
-            </div>
-            <div className="rounded-xl bg-[var(--subtle)]/60 p-3">
-              <div className="text-[11px] text-[var(--muted)]">平均步频</div>
-              <div className="font-mono-num mt-1 text-base font-bold text-[var(--ink)]">
-                {(planResult.avgCadence ?? 0).toFixed(1)}
-              </div>
-            </div>
-            <div className="rounded-xl bg-[var(--subtle)]/60 p-3">
-              <div className="text-[11px] text-[var(--muted)]">10 秒分桶</div>
-              <div className="font-mono-num mt-1 text-base font-bold text-[var(--ink)]">
-                {planResult.bucketCount}
-              </div>
-            </div>
-            <div className="rounded-xl bg-[var(--subtle)]/60 p-3">
-              <div className="text-[11px] text-[var(--muted)]">步频自相关 r₁</div>
-              <div className="font-mono-num mt-1 text-base font-bold text-[var(--ink)]">
-                {planResult.autocorr !== undefined ? planResult.autocorr.toFixed(3) : '—'}
-              </div>
-            </div>
-            <div className="rounded-xl bg-[var(--subtle)]/60 p-3">
-              <div className="text-[11px] text-[var(--muted)]">打卡点命中</div>
-              <div className="font-mono-num mt-1 text-base font-bold text-[var(--ink)]">
-                {planResult.checkpointTotal != null
-                  ? `${planResult.checkpointPassed ?? 0} / ${planResult.checkpointTotal}`
-                  : '无要求'}
-              </div>
-            </div>
-          </div>
-
-          {planResult.issues && planResult.issues.length > 0 && (
-            <div className="mt-4 space-y-2">
-              {planResult.issues.map((item, idx) => {
-                const isObj = typeof item === 'object' && item !== null;
-                const sev = isObj ? item.severity : 'warn';
-                const text = isObj
-                  ? `${item.code ? `[${item.code}] ` : ''}${item.message || ''}`
-                  : String(item);
-                const fatal = sev === 'fatal';
-                return (
-                  <div
-                    key={idx}
-                    className={cn(
-                      'flex items-start gap-2 rounded-xl border px-3 py-2 text-xs',
-                      fatal
-                        ? 'border-[var(--danger-border)] bg-[var(--danger-soft)] text-[var(--danger-text)]'
-                        : 'border-[var(--warn-border)] bg-[var(--warn-soft)] text-[var(--warn-text)]',
-                    )}
-                  >
-                    {fatal ? (
-                      <XCircle className="mt-0.5 size-3.5 shrink-0" />
-                    ) : (
-                      <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
-                    )}
-                    <span>{text}</span>
+              <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-6">
+                <div className="rounded-xl bg-[var(--subtle)]/60 p-3">
+                  <div className="text-[11px] text-[var(--muted)]">实际里程</div>
+                  <div className="font-mono-num mt-1 text-base font-bold text-[var(--ink)]">
+                    {planResult.actualLength ?? '—'} m
                   </div>
-                );
-              })}
-            </div>
-          )}
+                </div>
+                <div className="rounded-xl bg-[var(--subtle)]/60 p-3">
+                  <div className="text-[11px] text-[var(--muted)]">轨迹点数</div>
+                  <div className="font-mono-num mt-1 text-base font-bold text-[var(--ink)]">
+                    {planResult.pointCount ?? '—'}
+                  </div>
+                </div>
+                <div className="rounded-xl bg-[var(--subtle)]/60 p-3">
+                  <div className="text-[11px] text-[var(--muted)]">平均步频</div>
+                  <div className="font-mono-num mt-1 text-base font-bold text-[var(--ink)]">
+                    {(planResult.avgCadence ?? 0).toFixed(1)}
+                  </div>
+                </div>
+                <div className="rounded-xl bg-[var(--subtle)]/60 p-3">
+                  <div className="text-[11px] text-[var(--muted)]">10 秒分桶</div>
+                  <div className="font-mono-num mt-1 text-base font-bold text-[var(--ink)]">
+                    {planResult.bucketCount ?? '—'}
+                  </div>
+                </div>
+                <div className="rounded-xl bg-[var(--subtle)]/60 p-3">
+                  <div className="text-[11px] text-[var(--muted)]">步频自相关 r₁</div>
+                  <div className="font-mono-num mt-1 text-base font-bold text-[var(--ink)]">
+                    {(planResult.stepAutocorr ?? planResult.autocorr) !== undefined
+                      ? (planResult.stepAutocorr ?? planResult.autocorr)!.toFixed(3)
+                      : '—'}
+                  </div>
+                </div>
+                <div className="rounded-xl bg-[var(--subtle)]/60 p-3">
+                  <div className="text-[11px] text-[var(--muted)]">打卡点命中</div>
+                  <div className="font-mono-num mt-1 text-base font-bold text-[var(--ink)]">
+                    {planResult.checkpointTotal != null
+                      ? `${planResult.checkpointPassed ?? 0} / ${planResult.checkpointTotal}`
+                      : '无要求'}
+                  </div>
+                </div>
+              </div>
 
-          {planResult.logs && planResult.logs.length > 0 && (
-            <details className="mt-4">
-              <summary className="cursor-pointer text-xs font-medium text-[var(--muted)] hover:text-[var(--ink)]">
-                查看生成日志（{planResult.logs.length} 条）
-              </summary>
-              <pre className="font-mono-num mt-2 max-h-56 overflow-y-auto rounded-xl bg-[var(--subtle)] p-3 text-[11px] whitespace-pre-wrap text-[var(--ink)]">
-                {planResult.logs.join('\n')}
-              </pre>
-            </details>
+              {planResult.issues && planResult.issues.length > 0 && (
+                <div className="mt-4 space-y-2">
+                  {planResult.issues.map((item, idx) => {
+                    const isObj = typeof item === 'object' && item !== null;
+                    const sev = isObj ? item.severity : 'warn';
+                    const text = isObj
+                      ? `${item.code ? `[${item.code}] ` : ''}${item.message || ''}`
+                      : String(item);
+                    const fatal = sev === 'fatal';
+                    return (
+                      <div
+                        key={idx}
+                        className={cn(
+                          'flex items-start gap-2 rounded-xl border px-3 py-2 text-xs',
+                          fatal
+                            ? 'border-[var(--danger-border)] bg-[var(--danger-soft)] text-[var(--danger-text)]'
+                            : 'border-[var(--warn-border)] bg-[var(--warn-soft)] text-[var(--warn-text)]',
+                        )}
+                      >
+                        {fatal ? (
+                          <XCircle className="mt-0.5 size-3.5 shrink-0" />
+                        ) : (
+                          <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+                        )}
+                        <span>{text}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {planResult.logs && planResult.logs.length > 0 && (
+                <details className="mt-4">
+                  <summary className="cursor-pointer text-xs font-medium text-[var(--muted)] hover:text-[var(--ink)]">
+                    查看生成日志（{planResult.logs.length} 条）
+                  </summary>
+                  <pre className="font-mono-num mt-2 max-h-56 overflow-y-auto rounded-xl bg-[var(--subtle)] p-3 text-[11px] whitespace-pre-wrap text-[var(--ink)]">
+                    {planResult.logs.join('\n')}
+                  </pre>
+                </details>
+              )}
+            </>
           )}
         </Card>
       )}

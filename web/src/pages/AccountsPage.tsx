@@ -183,9 +183,9 @@ export function AccountsPage() {
         gapMs: 8000,
       };
       if (batchLat.trim() && batchLng.trim()) {
-        body.centerLat = Number(batchLat);
-        body.centerLng = Number(batchLng);
-        body.coordSystem = 'gcj02';
+        body.lat = Number(batchLat);
+        body.lng = Number(batchLng);
+        body.coord = 'gcj02';
       }
       const res = await api.batch(body);
       setBatchResult(res);

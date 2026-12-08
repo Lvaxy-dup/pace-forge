@@ -634,6 +634,7 @@ pub(crate) fn handle_run(
         free_run: sport_type != 1,
         start_at_ms,
         custom_path,
+        end: parse_end(&f),
         alt_range: f.alt_range(),
         prefer_stadium: f.prefer_stadium(),
         prefer_roads: f.prefer_roads(),

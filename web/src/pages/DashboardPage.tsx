@@ -120,7 +120,16 @@ export function DashboardPage() {
 
   const doneM = semester?.summary?.semesterValidDis ?? 0;
   const targetM = semester?.goal?.targetDis ?? 0;
-  const semPct = targetM > 0 ? Math.min(100, (doneM / targetM) * 100) : 0;
+  const validCount = semester?.summary?.semesterValidCount ?? 0;
+  const totalCount = semester?.summary?.semesterCount ?? 0;
+  const targetCount = semester?.goal?.targetCount ?? 0;
+  const countByDisOnly = semester?.goal?.goalMethod === 2 && !totalCount;
+  const semPct =
+    targetM > 0
+      ? Math.min(100, (doneM / targetM) * 100)
+      : targetCount > 0
+        ? Math.min(100, (validCount / targetCount) * 100)
+        : 0;
 
   const handleSwitch = async (id: string, label: string) => {
     try {
@@ -316,7 +325,7 @@ export function DashboardPage() {
 
         <Card className="p-4">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-[var(--muted)]">学期有效里程</span>
+            <span className="text-xs font-medium text-[var(--muted)]">学期有效进度</span>
             <span className="flex size-8 items-center justify-center rounded-xl bg-[var(--brand-soft)] text-[var(--brand-text)]">
               <Target className="size-4" />
             </span>
@@ -327,6 +336,13 @@ export function DashboardPage() {
               {targetM > 0 ? ` / ${(targetM / 1000).toFixed(1)} km` : ' km'}
             </span>
           </div>
+          <div className="font-mono-num mt-1 text-[11px] text-[var(--muted)]">
+            {semester?.summary
+              ? countByDisOnly
+                ? `按里程考核 · 有效率 ${((semester.summary.validRatio || 0) * 100).toFixed(1)}%`
+                : `有效 ${validCount} 次（共 ${totalCount} 次${targetCount > 0 ? ` / 目标 ${targetCount} 次` : ''}）`
+              : '点击「查学期进度」加载'}
+          </div>
           <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[var(--subtle)]">
             <div
               className="h-full rounded-full bg-[var(--brand)] transition-all"
@@ -334,9 +350,9 @@ export function DashboardPage() {
             />
           </div>
           <div className="mt-1.5 flex items-center justify-between text-[11px] text-[var(--muted)]">
-            <span>{semester?.summary?.sname || '点击查学期加载'}</span>
+            <span className="truncate">{semester?.summary?.sname || '—'}</span>
             {semester?.goal && (
-              <span className="font-mono-num">
+              <span className="font-mono-num shrink-0">
                 {semester.goal.daysLeft >= 0 ? `剩 ${semester.goal.daysLeft} 天` : '已结束'}
               </span>
             )}

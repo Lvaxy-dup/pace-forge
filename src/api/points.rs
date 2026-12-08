@@ -79,6 +79,17 @@ pub fn url_sign(url: &str) -> String {
     crate::crypto::hex_lower(&hasher.finalize())
 }
 
+/// 把内部 BD-09 锚点转成点位接口要求的 GCJ-02 坐标。
+///
+/// 实机实测：`/api/v560/get/1/distance/{d}` 按 GCJ-02 口径检索附近打卡点
+/// （与官方 Android 端直接上报高德定位 GCJ-02 坐标一致）。若把内部 BD-09
+/// 原样发出，服务端会按 GCJ-02 解读，等价于把当前位置往东北方向整体偏移
+/// ~800~900 米，导致下发的 5 个打卡点落在几百米外的另一片区域。
+#[must_use]
+pub(crate) fn request_coords_gcj(bd_lat: f64, bd_lon: f64) -> (f64, f64) {
+    super::coord::bd09_to_gcj02(bd_lat, bd_lon)
+}
+
 /// 构造 `runec` 载荷。
 ///
 /// 明文 = `{uid}{lon:.6}{lat:.6}{整秒ms}`
@@ -141,15 +152,18 @@ pub fn fetch_points_at_distance(
         .cloned()
         .unwrap_or_else(|| "0".into());
 
+    // 内部调用方（flow / web）统一传 BD-09；点位接口按 GCJ-02 检索附近打卡点，
+    // 需先转回 GCJ-02 再写入 latitude/longitude 与 runec，否则服务端会偏东北 ~850m 选点。
+    let (req_lat, req_lon) = request_coords_gcj(lat, lon);
     let url = format!("{}{}", hosts::RUN, points_path(distance_m));
     let start_ms = now_ms();
-    let runec_plain = runec_plain(&uid, lon, lat, start_ms);
+    let runec_plain = runec_plain(&uid, req_lon, req_lat, start_ms);
     let env = seal_with_order(&runec_plain, OuterOrder::Observed)?;
 
     let mut body = json!({
         "sportType": 4,
-        "longitude": lon,
-        "latitude": lat,
+        "longitude": req_lon,
+        "latitude": req_lat,
         "sign": url_sign(&url),
         "uuid": super::client::uuid_v4(),
         "selectedUnid": unid,
@@ -552,5 +566,17 @@ mod tests {
         assert_eq!(points_path(-5), "/api/v560/get/1/distance/1");
         // 默认常量必须与 distance/1 一致，否则缓存 key 与真实请求会对不上
         assert_eq!(points_path(1), POINTS_PATH);
+    }
+
+    #[test]
+    fn request_coords_converts_bd09_to_gcj02() {
+        let gcj_in = (34.221_526_f64, 117.200_922_f64);
+        let bd = super::super::coord::gcj02_to_bd09(gcj_in.0, gcj_in.1);
+        let req = request_coords_gcj(bd.0, bd.1);
+        let err_m = crate::track::geo::distance(gcj_in, req);
+        assert!(
+            err_m < 2.0,
+            "BD-09 锚点转回 GCJ-02 发点位接口后偏差 {err_m:.2}m，应回到原始位置"
+        );
     }
 }

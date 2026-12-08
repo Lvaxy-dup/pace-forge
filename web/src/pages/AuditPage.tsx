@@ -80,7 +80,53 @@ export function AuditPage() {
     enabled: tab === 'records',
   });
 
+  const {
+    data: semesterData,
+    isFetching: semFetching,
+    refetch: refetchSemester,
+  } = useQuery({
+    queryKey: ['semester'],
+    queryFn: api.semester,
+    enabled: tab === 'records',
+    staleTime: 120_000,
+  });
+
   const rows = useMemo(() => pickRecordRows(recordsRaw), [recordsRaw]);
+
+  const pageStats = useMemo(() => {
+    let validCount = 0;
+    let totalKm = 0;
+    for (const r of rows) {
+      if (Boolean(r.complete ?? r.completed ?? r.isValid ?? r.is_valid ?? false)) {
+        validCount += 1;
+      }
+      totalKm += distKm(r);
+    }
+    const rawTotal = Number(
+      recordsRaw?.total ?? recordsRaw?.totalCount ?? recordsRaw?.totalElements ?? 0,
+    );
+    return {
+      count: rows.length,
+      validCount,
+      invalidCount: rows.length - validCount,
+      totalKm,
+      serverTotal: Number.isFinite(rawTotal) && rawTotal > 0 ? rawTotal : null,
+    };
+  }, [rows, recordsRaw]);
+
+  const autoSelectedRef = useRef<string>('');
+  useEffect(() => {
+    if (tab !== 'records' || rows.length === 0) return;
+    const key = `${sportType}-${page}-${rows.length}`;
+    if (autoSelectedRef.current === key) return;
+    const first = rows[0];
+    const rrid = Number(first?.rrid ?? first?.recordId ?? first?.id ?? 0);
+    if (rrid > 0) {
+      autoSelectedRef.current = key;
+      void loadRecordDetail(rrid);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab, sportType, page, rows]);
 
   const loadRecordDetail = async (rrid: number) => {
     const seq = ++reqSeqRef.current;
@@ -254,41 +300,241 @@ export function AuditPage() {
 
       {/* TAB 1: 跑步记录 */}
       {tab === 'records' && (
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-          <Card className="flex flex-col p-4 lg:col-span-5">
-            <div className="mb-3 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1 rounded-lg bg-[var(--subtle)] p-0.5 text-xs">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSportType(1);
-                    setPage(1);
-                  }}
-                  className={cn(
-                    'cursor-pointer rounded-md px-2.5 py-1 font-medium',
-                    sportType === 1 ? 'bg-[var(--surface)] text-[var(--ink)]' : 'text-[var(--muted)]',
-                  )}
-                >
-                  记分跑
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSportType(4);
-                    setPage(1);
-                  }}
-                  className={cn(
-                    'cursor-pointer rounded-md px-2.5 py-1 font-medium',
-                    sportType === 4 ? 'bg-[var(--surface)] text-[var(--ink)]' : 'text-[var(--muted)]',
-                  )}
-                >
-                  户外跑
-                </button>
+        <div className="space-y-4">
+          {/* 记分跑 · 学期进度与统计次数（还原原项目 #semPanel 全量字段） */}
+          <Card className="p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm font-semibold text-[var(--ink)]">记分跑 · 学期进度与次数统计</h2>
+                {semesterData?.summary?.sname && (
+                  <Badge tone="info">{semesterData.summary.sname}</Badge>
+                )}
+                {semesterData?.goal && (
+                  <Badge
+                    tone={
+                      semesterData.goal.daysLeft < 0
+                        ? 'neutral'
+                        : semesterData.goal.daysLeft < 7
+                          ? 'danger'
+                          : 'success'
+                    }
+                  >
+                    {semesterData.goal.daysLeft >= 0
+                      ? `学期剩余 ${semesterData.goal.daysLeft} 天`
+                      : '本学期已结束'}
+                  </Badge>
+                )}
               </div>
-              <Button variant="ghost" size="icon" onClick={() => void refetchRecords()}>
+              <Button
+                variant="outline"
+                size="sm"
+                loading={semFetching}
+                onClick={() => void refetchSemester()}
+              >
                 <RefreshCw className="size-3.5" />
+                刷新学期统计
               </Button>
             </div>
+
+            {semesterData?.summaryError ? (
+              <div className="mt-3 rounded-xl border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--danger-text)]">
+                {semesterData.summaryError}
+              </div>
+            ) : semesterData?.summary ? (
+              (() => {
+                const sm = semesterData.summary;
+                const g = semesterData.goal;
+                const doneM = sm.semesterValidDis || 0;
+                const totalM = sm.semesterDis || 0;
+                const targetM = g?.targetDis || 0;
+                const targetCnt = g?.targetCount || 0;
+                const validCnt = sm.semesterValidCount || 0;
+                const totalCnt = sm.semesterCount || 0;
+                const ratio = sm.validRatio || 0;
+                const countByDisOnly = g?.goalMethod === 2 && !totalCnt;
+                const pct =
+                  targetM > 0
+                    ? Math.min(100, (doneM / targetM) * 100)
+                    : targetCnt > 0
+                      ? Math.min(100, (validCnt / targetCnt) * 100)
+                      : 0;
+                const remainKm = Math.max(0, targetM - doneM) / 1000;
+                const remainCnt = Math.max(0, targetCnt - validCnt);
+                return (
+                  <div className="mt-4 space-y-3">
+                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+                      <div className="rounded-xl bg-[var(--subtle)]/60 p-3">
+                        <div className="text-[11px] text-[var(--muted)]">有效次数 / 累计次数</div>
+                        {countByDisOnly ? (
+                          <div className="mt-1 text-xs font-semibold text-[var(--warn-text)]">
+                            按里程考核（不计次数）
+                          </div>
+                        ) : (
+                          <>
+                            <div className="font-mono-num mt-1 text-base font-bold text-[var(--ink)]">
+                              {validCnt} <span className="text-xs font-normal text-[var(--muted)]">/ {totalCnt} 次</span>
+                            </div>
+                            {targetCnt > 0 && (
+                              <div className="font-mono-num mt-0.5 text-[10px] text-[var(--muted)]">
+                                目标 {targetCnt} 次 · 差 {remainCnt} 次
+                              </div>
+                            )}
+                          </>
+                        )}
+                      </div>
+
+                      <div className="rounded-xl bg-[var(--subtle)]/60 p-3">
+                        <div className="text-[11px] text-[var(--muted)]">有效里程</div>
+                        <div className="font-mono-num mt-1 text-base font-bold text-[var(--brand-text)]">
+                          {(doneM / 1000).toFixed(2)} <span className="text-xs font-normal">km</span>
+                        </div>
+                        <div className="font-mono-num mt-0.5 text-[10px] text-[var(--muted)]">
+                          累计 {(totalM / 1000).toFixed(2)} km
+                        </div>
+                      </div>
+
+                      <div className="rounded-xl bg-[var(--subtle)]/60 p-3">
+                        <div className="text-[11px] text-[var(--muted)]">有效率</div>
+                        <div
+                          className={cn(
+                            'font-mono-num mt-1 text-base font-bold',
+                            ratio < 0.9 ? 'text-[var(--warn-text)]' : 'text-[var(--brand-text)]',
+                          )}
+                        >
+                          {(ratio * 100).toFixed(1)}%
+                        </div>
+                        <div className="mt-0.5 text-[10px] text-[var(--muted)]">有效 / 累计里程比</div>
+                      </div>
+
+                      <div className="rounded-xl bg-[var(--subtle)]/60 p-3">
+                        <div className="text-[11px] text-[var(--muted)]">学期目标</div>
+                        <div className="font-mono-num mt-1 text-base font-bold text-[var(--ink)]">
+                          {targetM > 0 ? `${(targetM / 1000).toFixed(1)} km` : '—'}
+                        </div>
+                        <div className="font-mono-num mt-0.5 text-[10px] text-[var(--muted)]">
+                          {targetCnt > 0 ? `目标次数 ${targetCnt} 次` : g ? '无次数目标' : '未取到目标'}
+                        </div>
+                      </div>
+
+                      <div className="rounded-xl bg-[var(--subtle)]/60 p-3">
+                        <div className="text-[11px] text-[var(--muted)]">还差</div>
+                        <div
+                          className={cn(
+                            'font-mono-num mt-1 text-base font-bold',
+                            pct >= 100 ? 'text-[var(--brand-text)]' : 'text-[var(--warn-text)]',
+                          )}
+                        >
+                          {targetM > 0 ? `${remainKm.toFixed(2)} km` : targetCnt > 0 ? `${remainCnt} 次` : '—'}
+                        </div>
+                        <div className="font-mono-num mt-0.5 text-[10px] text-[var(--muted)]">
+                          {pct >= 100 ? '已达标' : `已完成 ${pct.toFixed(1)}%`}
+                        </div>
+                      </div>
+
+                      <div className="rounded-xl bg-[var(--subtle)]/60 p-3">
+                        <div className="text-[11px] text-[var(--muted)]">学期剩余</div>
+                        <div
+                          className={cn(
+                            'font-mono-num mt-1 text-base font-bold',
+                            g && g.daysLeft >= 0 && g.daysLeft < 7
+                              ? 'text-[var(--danger-text)]'
+                              : 'text-[var(--ink)]',
+                          )}
+                        >
+                          {g ? (g.daysLeft >= 0 ? `${g.daysLeft} 天` : '已结束') : '—'}
+                        </div>
+                        <div className="mt-0.5 text-[10px] text-[var(--muted)]">
+                          {g?.inTerm ? '进行中' : g ? '非学期时段' : '待加载'}
+                        </div>
+                      </div>
+                    </div>
+
+                    {(targetM > 0 || targetCnt > 0) && (
+                      <div className="space-y-1">
+                        <div className="h-2 w-full overflow-hidden rounded-full bg-[var(--subtle)]">
+                          <div
+                            className="h-full rounded-full bg-[var(--brand)] transition-all"
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between text-[11px] text-[var(--muted)]">
+                          <span>{sm.text || `${sm.sname || '本学期'} 进度`}</span>
+                          <span className="font-mono-num font-medium text-[var(--ink)]">
+                            完成 {pct.toFixed(1)}%
+                          </span>
+                        </div>
+                      </div>
+                    )}
+
+                    {semesterData.goalError && (
+                      <div className="rounded-xl border border-[var(--warn-border)] bg-[var(--warn-soft)] px-3 py-2 text-xs text-[var(--warn-text)]">
+                        目标查询提示：{semesterData.goalError}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()
+            ) : (
+              <div className="mt-3 text-xs text-[var(--muted)]">
+                {semFetching ? '正在查询学期进度与统计次数…' : '暂无学期统计数据，点击右上角「刷新学期统计」获取'}
+              </div>
+            )}
+          </Card>
+
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+            <Card className="flex flex-col p-4 lg:col-span-5">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1 rounded-lg bg-[var(--subtle)] p-0.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSportType(1);
+                      setPage(1);
+                    }}
+                    className={cn(
+                      'cursor-pointer rounded-md px-2.5 py-1 font-medium',
+                      sportType === 1 ? 'bg-[var(--surface)] text-[var(--ink)]' : 'text-[var(--muted)]',
+                    )}
+                  >
+                    记分跑
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSportType(4);
+                      setPage(1);
+                    }}
+                    className={cn(
+                      'cursor-pointer rounded-md px-2.5 py-1 font-medium',
+                      sportType === 4 ? 'bg-[var(--surface)] text-[var(--ink)]' : 'text-[var(--muted)]',
+                    )}
+                  >
+                    户外跑
+                  </button>
+                </div>
+                <Button variant="ghost" size="icon" onClick={() => void refetchRecords()}>
+                  <RefreshCw className="size-3.5" />
+                </Button>
+              </div>
+
+              {!recordsPending && rows.length > 0 && (
+                <div className="font-mono-num mb-3 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg bg-[var(--subtle)]/60 px-2.5 py-1.5 text-[11px] text-[var(--muted)]">
+                  <span>
+                    本页 <b className="text-[var(--ink)]">{pageStats.count}</b> 条
+                    {pageStats.serverTotal ? `（共 ${pageStats.serverTotal} 条）` : ''}
+                  </span>
+                  <span>·</span>
+                  <span className="text-[var(--brand-text)]">有效 {pageStats.validCount}</span>
+                  {pageStats.invalidCount > 0 && (
+                    <>
+                      <span>·</span>
+                      <span className="text-[var(--danger-text)]">未达标 {pageStats.invalidCount}</span>
+                    </>
+                  )}
+                  <span>·</span>
+                  <span>本页合计 {pageStats.totalKm.toFixed(2)} km</span>
+                </div>
+              )}
 
             {recordsPending ? (
               <Spinner label="加载记录中…" />
@@ -445,40 +691,152 @@ export function AuditPage() {
               </div>
             )}
 
-            {/* Detail KV */}
-            {detailData && (
-              <div className="mt-4 grid grid-cols-2 gap-2.5 text-xs sm:grid-cols-4">
-                <div className="rounded-xl bg-[var(--subtle)]/50 p-2.5">
-                  <div className="text-[11px] text-[var(--muted)]">总距离</div>
-                  <div className="font-mono-num mt-0.5 font-semibold text-[var(--ink)]">
-                    {distKm(detailData).toFixed(2)} km
+            {/* Detail KV（补全原项目 detailHtml 全部字段 + 逐条规则裁定） */}
+            {detailData && (() => {
+              const totalKmVal = distKm(detailData);
+              const rawValidD = Number(
+                detailData.validDistance ?? detailData.validDis ?? detailData.valid_distance ?? 0,
+              );
+              const validKmVal = rawValidD > 0 ? (rawValidD < 200 ? rawValidD : rawValidD / 1000) : 0;
+              const totalSec = Math.round(
+                Number(detailData.totalTime ?? detailData.total_time ?? detailData.runTime ?? 0),
+              );
+              const validSec = Math.round(
+                Number(detailData.validTime ?? detailData.valid_time ?? 0),
+              );
+              const freq = Math.round(
+                Number(detailData.avgStepFreq ?? detailData.avg_step_freq ?? detailData.stepFreq ?? 0),
+              );
+              const cal = Math.round(Number(detailData.calorie ?? 0));
+              const rid = detailData.rrid ?? detailData.recordId ?? detailData.id ?? selectedRrid;
+              const unCompleteReason =
+                detailData.unCompleteReason ?? detailData.uncomplete_reason ?? null;
+              const statusInfo =
+                typeof detailData.statusInfo === 'string' && detailData.statusInfo.trim()
+                  ? detailData.statusInfo.trim()
+                  : null;
+              const reasonList = Array.isArray(detailData.reasonList)
+                ? (detailData.reasonList as {
+                    complete?: boolean;
+                    reason?: string;
+                    completeStatus?: number;
+                  }[])
+                : [];
+              const failedReasons = reasonList
+                .filter((x) => x && x.complete === false && x.reason)
+                .map((x) => x.reason!);
+              return (
+                <div className="mt-4 space-y-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    {rid && (
+                      <button
+                        type="button"
+                        onClick={() => void copyText(String(rid))}
+                        className="font-mono-num inline-flex cursor-pointer items-center gap-1 rounded-lg bg-[var(--subtle)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink)] hover:bg-[var(--border)]"
+                        title="点击复制记录编号 rrid"
+                      >
+                        记录编号 rrid #{String(rid)}
+                        <Copy className="size-3 text-[var(--muted)]" />
+                      </button>
+                    )}
+                    {statusInfo && (
+                      <span className="text-[11px] text-[var(--muted)]">{statusInfo}</span>
+                    )}
                   </div>
-                </div>
-                <div className="rounded-xl bg-[var(--subtle)]/50 p-2.5">
-                  <div className="text-[11px] text-[var(--muted)]">有效距离</div>
-                  <div className="font-mono-num mt-0.5 font-semibold text-[var(--ink)]">
-                    {(
-                      Number(detailData.validDistance ?? detailData.validDis ?? 0) /
-                      (Number(detailData.validDistance ?? detailData.validDis ?? 0) > 200 ? 1000 : 1)
-                    ).toFixed(2)}{' '}
-                    km
+
+                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                    <div className="rounded-xl bg-[var(--subtle)]/50 p-2.5">
+                      <div className="text-[11px] text-[var(--muted)]">总距离</div>
+                      <div className="font-mono-num mt-0.5 font-semibold text-[var(--ink)]">
+                        {totalKmVal.toFixed(2)} km
+                      </div>
+                    </div>
+                    <div className="rounded-xl bg-[var(--subtle)]/50 p-2.5">
+                      <div className="text-[11px] text-[var(--muted)]">有效距离</div>
+                      <div className="font-mono-num mt-0.5 font-semibold text-[var(--ink)]">
+                        {validKmVal.toFixed(2)} km
+                      </div>
+                    </div>
+                    <div className="rounded-xl bg-[var(--subtle)]/50 p-2.5">
+                      <div className="text-[11px] text-[var(--muted)]">总时长</div>
+                      <div className="font-mono-num mt-0.5 font-semibold text-[var(--ink)]">
+                        {formatDuration(totalSec)}
+                      </div>
+                    </div>
+                    <div className="rounded-xl bg-[var(--subtle)]/50 p-2.5">
+                      <div className="text-[11px] text-[var(--muted)]">有效时长</div>
+                      <div className="font-mono-num mt-0.5 font-semibold text-[var(--ink)]">
+                        {formatDuration(validSec)}
+                      </div>
+                    </div>
+                    <div className="rounded-xl bg-[var(--subtle)]/50 p-2.5">
+                      <div className="text-[11px] text-[var(--muted)]">配速</div>
+                      <div className="font-mono-num mt-0.5 font-semibold text-[var(--ink)]">
+                        {formatPace(totalKmVal, totalSec)}
+                      </div>
+                    </div>
+                    <div className="rounded-xl bg-[var(--subtle)]/50 p-2.5">
+                      <div className="text-[11px] text-[var(--muted)]">平均步频</div>
+                      <div className="font-mono-num mt-0.5 font-semibold text-[var(--ink)]">
+                        {freq ? `${freq} 步/分` : '—'}
+                      </div>
+                    </div>
+                    <div className="rounded-xl bg-[var(--subtle)]/50 p-2.5">
+                      <div className="text-[11px] text-[var(--muted)]">消耗</div>
+                      <div className="font-mono-num mt-0.5 font-semibold text-[var(--ink)]">
+                        {cal ? `${cal} 千卡` : '—'}
+                      </div>
+                    </div>
+                    <div className="rounded-xl bg-[var(--subtle)]/50 p-2.5">
+                      <div className="text-[11px] text-[var(--muted)]">轨迹点数</div>
+                      <div className="font-mono-num mt-0.5 font-semibold text-[var(--ink)]">
+                        {trackPts.length > 0 ? `${trackPts.length} 个` : '无'}
+                      </div>
+                    </div>
                   </div>
+
+                  {reasonList.length > 0 && (
+                    <div className="rounded-xl border border-[var(--border)] bg-[var(--subtle)]/40 p-3">
+                      <div className="mb-2 text-[11px] font-semibold text-[var(--ink)]">
+                        服务端逐条规则裁定
+                        {failedReasons.length > 0 && (
+                          <span className="ml-2 text-[var(--danger-text)]">
+                            （{failedReasons.length} 项未通过）
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {reasonList
+                          .filter((x) => x && x.reason)
+                          .map((x, i) => (
+                            <Badge key={i} tone={x.complete === false ? 'danger' : 'success'}>
+                              {x.complete === false ? '✗ ' : '✓ '}
+                              {x.reason}
+                            </Badge>
+                          ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {failedReasons.length === 0 &&
+                    unCompleteReason !== null &&
+                    String(unCompleteReason) !== '0' &&
+                    String(unCompleteReason) !== '' && (
+                      <div className="rounded-xl border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3 py-2 text-[var(--danger-text)]">
+                        未达标原因：{String(unCompleteReason)}
+                      </div>
+                    )}
+
+                  {detailData.jsonFromObs === 1 && trackPts.length === 0 && (
+                    <div className="rounded-xl border border-[var(--border)] bg-[var(--subtle)]/50 px-3 py-2 text-[11px] text-[var(--muted)]">
+                      轨迹来源：App 本地库（服务端不存轨迹点，OBS 中未命中该记录对象）
+                    </div>
+                  )}
                 </div>
-                <div className="rounded-xl bg-[var(--subtle)]/50 p-2.5">
-                  <div className="text-[11px] text-[var(--muted)]">平均步频</div>
-                  <div className="font-mono-num mt-0.5 font-semibold text-[var(--ink)]">
-                    {Number(detailData.avgStepFreq ?? detailData.stepFreq ?? 0) || '—'} 步/分
-                  </div>
-                </div>
-                <div className="rounded-xl bg-[var(--subtle)]/50 p-2.5">
-                  <div className="text-[11px] text-[var(--muted)]">消耗</div>
-                  <div className="font-mono-num mt-0.5 font-semibold text-[var(--ink)]">
-                    {Number(detailData.calorie ?? 0) || '—'} 千卡
-                  </div>
-                </div>
-              </div>
-            )}
+              );
+            })()}
           </Card>
+          </div>
         </div>
       )}
 

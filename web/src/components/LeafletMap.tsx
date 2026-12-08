@@ -235,7 +235,7 @@ export function LeafletMap({
       })
         .bindTooltip('定位锚点 / 起点')
         .addTo(group);
-      if (fitTargets.length === 0) fitTargets.push(startAnchor);
+      fitTargets.push(startAnchor);
     }
     if (endAnchor) {
       L.circleMarker(endAnchor, {
@@ -246,6 +246,7 @@ export function LeafletMap({
       })
         .bindTooltip('自定义终点')
         .addTo(group);
+      fitTargets.push(endAnchor);
     }
 
     if (fitTargets.length >= 2 && interactionMode === 'none') {

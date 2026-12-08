@@ -18,7 +18,7 @@ pub(crate) struct PlanForm {
     #[serde(deserialize_with = "super::opt_f64")]
     pub(crate) duration: Option<f64>,
     /// 手填总步数；`0` 与缺失同义（交给配速推算）。
-    #[serde(deserialize_with = "super::opt_i64")]
+    #[serde(alias = "targetSteps", deserialize_with = "super::opt_i64")]
     pub(crate) steps: Option<i64>,
     /// 运动类型，默认 1（跑步）。
     #[serde(deserialize_with = "super::opt_i64")]
@@ -30,13 +30,13 @@ pub(crate) struct PlanForm {
     #[serde(deserialize_with = "super::opt_i64")]
     pub(crate) start_at_ms: Option<i64>,
     /// 中心点纬度。
-    #[serde(deserialize_with = "super::opt_f64")]
+    #[serde(alias = "centerLat", deserialize_with = "super::opt_f64")]
     pub(crate) lat: Option<f64>,
     /// 中心点经度。
-    #[serde(deserialize_with = "super::opt_f64")]
+    #[serde(alias = "centerLng", deserialize_with = "super::opt_f64")]
     pub(crate) lng: Option<f64>,
     /// 坐标口径：`gcj02`（默认）/`wgs84`/`bd09`。
-    #[serde(deserialize_with = "super::opt_string")]
+    #[serde(alias = "coordSystem", deserialize_with = "super::opt_string")]
     pub(crate) coord: Option<String>,
     /// `stadium` 表示操场绕圈，其它值按自由路线。
     #[serde(deserialize_with = "super::opt_string")]

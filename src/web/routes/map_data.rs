@@ -42,30 +42,13 @@ pub(crate) fn handle_points(
 
     // 围栏：能拿到就一起返回（画图要它），拿不到也不阻断查点位
     let fences = crate::api::fence::fetch_fences(&client).unwrap_or_default();
-    let first_ring = |f: &crate::api::fence::Fence| -> Vec<Value> {
-        f.ring
-            .iter()
-            .map(|&(la, lo)| {
-                let (gl, go) = crate::api::coord::bd09_to_gcj02(la, lo);
-                json!([gl, go])
-            })
-            .collect()
-    };
-    let fence_json = fences.first().map(|f| {
-        json!({
-            "id": f.id,
-            "name": f.name,
-            "ringGcj": first_ring(f),
-            "ring": f.ring,
-        })
-    });
 
-    // 锚点：query 优先，其次围栏质心
+    // 锚点（内部 BD-09）：query 优先，其次围栏质心
     let lat = query_param(query, "lat").and_then(|v| v.parse::<f64>().ok());
     let lng = query_param(query, "lng").and_then(|v| v.parse::<f64>().ok());
     let anchor = match (lat, lng) {
         (Some(a), Some(b)) if !(a == 0.0 && b == 0.0) => {
-            // query 给的是底图坐标（GCJ-02），服务端要 BD-09
+            // query 给的是底图坐标（GCJ-02），内部统一落到 BD-09（点位接口发送前再转回 GCJ-02）
             let (ba, bo) = crate::api::coord::gcj02_to_bd09(a, b);
             (ba, bo, "query".to_string())
         }
@@ -82,14 +65,64 @@ pub(crate) fn handle_points(
             (a, b, format!("围栏「{}」质心", f.name))
         }
     };
+
+    // 按锚点挑选命中的围栏，避免多校区学校总是回第一个围栏
+    let picked = if fences.is_empty() {
+        None
+    } else {
+        crate::api::fence::select_by_anchor(&fences, (anchor.0, anchor.1), -1).ok()
+    };
+    let ring_to_gcj = |ring: &[(f64, f64)]| -> Vec<Value> {
+        ring.iter()
+            .map(|&(la, lo)| {
+                let (gl, go) = crate::api::coord::bd09_to_gcj02(la, lo);
+                json!([gl, go])
+            })
+            .collect()
+    };
+    let fence_json = picked
+        .as_ref()
+        .map(|pk| {
+            let ring = pk.selected.polygons.first().cloned().unwrap_or_default();
+            json!({
+                "id": pk.selected.fence_id,
+                "runAreaId": pk.selected.run_area_id,
+                "name": pk.selected.name,
+                "fallback": pk.fallback,
+                "distance": pk.distance_m,
+                "ringGcj": ring_to_gcj(&ring),
+                "ring": ring,
+                "allPolygonsGcj": pk.selected.polygons.iter().map(|r| ring_to_gcj(r)).collect::<Vec<_>>(),
+            })
+        })
+        .or_else(|| {
+            fences.first().map(|f| {
+                json!({
+                    "id": f.id,
+                    "name": f.name,
+                    "ringGcj": ring_to_gcj(&f.ring),
+                    "ring": f.ring,
+                })
+            })
+        });
+    let run_area_id = picked
+        .as_ref()
+        .map(|pk| pk.selected.run_area_id.to_string());
+
     let distance_m: i64 = query_param(query, "distance")
         .and_then(|v| v.parse::<f64>().ok())
         .map_or(2000, |km| {
             crate::number::round_to_i64(km * 1000.0).unwrap_or(0)
         });
 
-    match crate::api::points::fetch_points_at_distance(
-        &client, anchor.0, anchor.1, None, distance_m,
+    // 与 flow::stage_points 共用缓存槽：先查点位再生成轨迹时不重复消耗 5 分钟 3 次限流，
+    // 且保证前端预览到的打卡点与规划生成的打卡点完全一致。
+    match crate::api::points::fetch_points_cached_at(
+        &client,
+        anchor.0,
+        anchor.1,
+        run_area_id.as_deref(),
+        Some(distance_m),
     ) {
         Ok(ctx) => {
             let points: Vec<Value> = ctx

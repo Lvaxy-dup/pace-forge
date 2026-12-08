@@ -146,16 +146,19 @@ export interface PlanIssue {
 }
 
 export interface PlanResponse {
-  online: boolean;
-  actualLength: number;
-  pointCount: number;
-  bucketCount: number;
-  avgCadence: number;
+  ok?: boolean;
+  error?: string;
+  online?: boolean;
+  actualLength?: number;
+  pointCount?: number;
+  bucketCount?: number;
+  avgCadence?: number;
+  stepAutocorr?: number;
   autocorr?: number;
   trackMode?: string;
   stadiumFallback?: boolean;
-  blocked: boolean;
-  issueSummary: string;
+  blocked?: boolean;
+  issueSummary?: string;
   issues?: (PlanIssue | string)[];
   policy?: {
     minDistance: number;
