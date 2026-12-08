@@ -445,9 +445,9 @@ fn user_models_path() -> std::path::PathBuf {
     crate::api::session::data_dir().join("device_models.json")
 }
 
-fn load_user_models() -> BTreeMap<String, String> {
+fn load_user_models_at(path: &std::path::Path) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    let Ok(raw) = std::fs::read_to_string(user_models_path()) else {
+    let Ok(raw) = std::fs::read_to_string(path) else {
         return out;
     };
     let Ok(v) = serde_json::from_str::<Value>(&raw) else {
@@ -465,21 +465,30 @@ fn load_user_models() -> BTreeMap<String, String> {
 
 /// 用户层缓存的唯一实例。写入方和读取方必须拿到同一个——各自声明一个
 /// 函数内 `static` 是两份独立缓存，写完了读侧还是旧值。
-fn user_cache() -> &'static std::sync::Mutex<Option<BTreeMap<String, String>>> {
-    static CACHE: OnceLock<std::sync::Mutex<Option<BTreeMap<String, String>>>> = OnceLock::new();
+struct UserModelSnapshot {
+    path: std::path::PathBuf,
+    models: BTreeMap<String, String>,
+}
+
+fn user_cache() -> &'static std::sync::Mutex<Option<UserModelSnapshot>> {
+    static CACHE: OnceLock<std::sync::Mutex<Option<UserModelSnapshot>>> = OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(None))
 }
 
 /// 用户层映射（进程内缓存，写入后刷新）。
-fn user_models() -> BTreeMap<String, String> {
+fn user_models_at(path: &std::path::Path) -> BTreeMap<String, String> {
     let lock = user_cache();
     let mut g = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if g.is_none() {
-        *g = Some(load_user_models());
+    if g.as_ref().is_none_or(|snapshot| snapshot.path != path) {
+        *g = Some(UserModelSnapshot {
+            path: path.to_path_buf(),
+            models: load_user_models_at(path),
+        });
     }
-    g.clone().unwrap_or_default()
+    g.as_ref()
+        .map_or_else(BTreeMap::new, |snapshot| snapshot.models.clone())
 }
 
 /// 记一条用户级映射并刷缓存。`platform` 必须在内置 `platforms` 里。
@@ -489,6 +498,10 @@ fn user_models() -> BTreeMap<String, String> {
 /// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
 /// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn set_user_model(model: &str, platform: &str) -> Result<(), Error> {
+    set_user_model_at(&user_models_path(), model, platform)
+}
+
+fn set_user_model_at(path: &std::path::Path, model: &str, platform: &str) -> Result<(), Error> {
     let model = model.trim();
     let platform = platform.trim();
     if model.is_empty() || platform.is_empty() {
@@ -505,21 +518,24 @@ pub fn set_user_model(model: &str, platform: &str) -> Result<(), Error> {
                 .join(" / ")
         )));
     }
-    let path = user_models_path();
-    let mut all: Value = std::fs::read_to_string(&path)
+    let _transaction = crate::api::session::lock_file(path)?;
+    let mut all: Value = std::fs::read_to_string(path)
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_else(|| serde_json::json!({ "models": {} }));
     all["models"][model] = serde_json::json!({ "platform": platform, "src": "web" });
     let text = serde_json::to_string_pretty(&all)?;
-    crate::api::session::write_file_private(&path, text.as_bytes())?;
+    crate::api::session::write_file_private(path, text.as_bytes())?;
     // 刷新缓存（与读取侧共用 user_cache()）
     {
         let lock = user_cache();
         let mut g = lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *g = Some(load_user_models());
+        *g = Some(UserModelSnapshot {
+            path: path.to_path_buf(),
+            models: load_user_models_at(path),
+        });
     }
     Ok(())
 }
@@ -536,8 +552,12 @@ pub fn table() -> &'static Table {
 /// `src` 留空不影响结果：出处是给复核用的，不是准入门槛。
 #[must_use]
 pub fn soc_for_model(model: &str) -> Option<String> {
+    soc_for_model_at(&user_models_path(), model)
+}
+
+fn soc_for_model_at(path: &std::path::Path, model: &str) -> Option<String> {
     let model = model.trim();
-    if let Some(platform) = user_models().get(model)
+    if let Some(platform) = user_models_at(path).get(model)
         && let Some(soc) = soc_for_platform(platform)
     {
         return Some(soc.to_string());
@@ -664,7 +684,7 @@ pub fn resolve_device_spec(model: Option<&str>) -> ResolvedDeviceSpec {
     let t = table();
 
     // 1. 优先检查用户级覆盖层（若同时命中内置表，保留内置表的分辨率与营销名，仅替换平台）
-    let user_plat = user_models().get(raw).cloned();
+    let user_plat = user_models_at(&user_models_path()).get(raw).cloned();
     if let Some(m) = t.models.get(raw) {
         let plat_key = user_plat.as_deref().unwrap_or(m.platform.as_str());
         if let Some(p) = t.platforms.get(plat_key) {
@@ -955,10 +975,7 @@ mod tests {
         for i in 0..15 {
             let scope = format!("acc_{i}");
             let chosen = pick_auto_model(&scope, 12345, &taken).expect("应挑出机型");
-            assert!(
-                !taken.contains(&chosen),
-                "第 {i} 个账号撞机了：{chosen}"
-            );
+            assert!(!taken.contains(&chosen), "第 {i} 个账号撞机了：{chosen}");
             assert!(soc_for_model(&chosen).is_some(), "挑出的机型必须带真实 SoC");
             taken.push(chosen);
         }
@@ -986,36 +1003,30 @@ mod tests {
 
     /// 写入用户层后，同一进程里立刻要能查到（缓存必须共用一份）。
     ///
-    /// 会用真实数据目录，所以跑完把原文件恢复回去——测试不该在用户目录里
-    /// 留一条假机型。
+    /// 显式注入隔离路径，使用与生产相同的写入和缓存查找逻辑。
     #[test]
     fn user_model_takes_effect_immediately() {
-        let path = user_models_path();
-        let orig = std::fs::read_to_string(&path).ok();
-
-        set_user_model("UNIT_TEST_MODEL", "kalama").expect("写用户层");
+        let temp = crate::test_support::TestDir::new("user-model");
+        let path = temp.data().join("device_models.json");
+        crate::test_support::assert_isolated(&path, "用户机型映射");
+        set_user_model_at(&path, "UNIT_TEST_MODEL", "kalama").expect("写用户层");
         assert_eq!(
-            soc_for_model("UNIT_TEST_MODEL").as_deref(),
+            soc_for_model_at(&path, "UNIT_TEST_MODEL").as_deref(),
             Some("SM8550"),
             "写完立刻要生效"
         );
         // 平台代号不在内置表里要报错，不能默默写进去
-        assert!(set_user_model("UNIT_TEST_MODEL", "不存在的平台").is_err());
-
-        match orig {
-            Some(t) => {
-                let _ = crate::api::session::write_file_private(&path, t.as_bytes());
-            }
-            None => {
-                let _ = std::fs::remove_file(&path);
-            }
-        }
-        // 缓存也刷回磁盘现状
-        {
-            let lock = user_cache();
-            let mut g = lock.lock().unwrap_or_else(|p| p.into_inner());
-            *g = Some(load_user_models());
-        }
+        assert!(set_user_model_at(&path, "UNIT_TEST_MODEL", "不存在的平台").is_err());
+        let other = temp.data().join("other-models.json");
+        assert_eq!(
+            soc_for_model_at(&other, "UNIT_TEST_MODEL"),
+            None,
+            "缓存按路径隔离"
+        );
+        assert_eq!(
+            soc_for_model_at(&path, "UNIT_TEST_MODEL").as_deref(),
+            Some("SM8550")
+        );
     }
 
     #[test]

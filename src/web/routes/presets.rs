@@ -99,6 +99,18 @@ pub(crate) fn save_presets_in(dir: &Path, list: &[RoutePreset]) -> Result<(), Er
     session::write_file_private(&dir.join("presets.json"), text.as_bytes())
 }
 
+/// 对预设执行一次完整事务，保存、删除和备份导入共用同一把跨进程锁。
+pub(crate) fn update_presets_in<T>(
+    dir: &Path,
+    update: impl FnOnce(&mut Vec<RoutePreset>) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let _lock = session::lock_file(&dir.join("presets.json"))?;
+    let mut list = load_presets_in(dir);
+    let result = update(&mut list)?;
+    save_presets_in(dir, &list)?;
+    Ok(result)
+}
+
 fn validate_preset(p: &mut RoutePreset) -> Result<(), Error> {
     p.name = p.name.trim().to_string();
     if p.name.is_empty() || p.name.chars().count() > 60 {
@@ -114,7 +126,9 @@ fn validate_preset(p: &mut RoutePreset) -> Result<(), Error> {
         return Err(ErrorKind::client("配速区间不合法".into()));
     }
     if !matches!(p.sport_type, 1 | 4) {
-        return Err(ErrorKind::client("跑法只支持 1（记分跑）或 4（户外跑）".into()));
+        return Err(ErrorKind::client(
+            "跑法只支持 1（记分跑）或 4（户外跑）".into(),
+        ));
     }
     if !matches!(
         p.mode.as_str(),
@@ -147,7 +161,7 @@ fn validate_preset(p: &mut RoutePreset) -> Result<(), Error> {
 /// 获取全部路线预设：`GET /api/presets`。
 pub(crate) fn handle_presets_get(request: tiny_http::Request) -> Result<(), Error> {
     let mut items = load_presets_in(&session::data_dir());
-    items.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+    items.sort_by_key(|a| std::cmp::Reverse(a.updated_at_ms));
     json_ok(request, json!({ "count": items.len(), "items": items }))
 }
 
@@ -162,44 +176,82 @@ pub(crate) fn handle_presets_save(request: tiny_http::Request, body: &Value) -> 
     }
 
     let dir = session::data_dir();
-    let mut list = load_presets_in(&dir);
-    if let Some(slot) = list.iter_mut().find(|x| x.id == preset.id) {
-        *slot = preset.clone();
-    } else {
-        if list.len() >= MAX_PRESETS {
-            return json_err(
-                request,
-                &format!("最多保存 {MAX_PRESETS} 条路线预设，请先删除旧预设"),
-            );
+    let count = match update_presets_in(&dir, |list| {
+        if let Some(slot) = list.iter_mut().find(|x| x.id == preset.id) {
+            *slot = preset.clone();
+        } else {
+            if list.len() >= MAX_PRESETS {
+                return Err(ErrorKind::client(format!(
+                    "最多保存 {MAX_PRESETS} 条路线预设，请先删除旧预设"
+                )));
+            }
+            list.push(preset.clone());
         }
-        list.push(preset.clone());
-    }
-    if let Err(e) = save_presets_in(&dir, &list) {
-        return json_err_kind(request, &e);
-    }
-    json_ok(request, json!({ "preset": preset, "count": list.len() }))
+        Ok(list.len())
+    }) {
+        Ok(count) => count,
+        Err(e) => return json_err_kind(request, &e),
+    };
+    json_ok(request, json!({ "preset": preset, "count": count }))
 }
 
 /// 删除一条路线预设：`DELETE /api/presets/{id}`。
-pub(crate) fn handle_presets_delete(
-    request: tiny_http::Request,
-    id: &str,
-) -> Result<(), Error> {
+pub(crate) fn handle_presets_delete(request: tiny_http::Request, id: &str) -> Result<(), Error> {
     let dir = session::data_dir();
-    let mut list = load_presets_in(&dir);
-    let before = list.len();
-    list.retain(|x| x.id != id);
-    let removed = list.len() != before;
-    if removed && let Err(e) = save_presets_in(&dir, &list) {
-        return json_err_kind(request, &e);
-    }
-    json_ok(request, json!({ "removed": removed, "count": list.len() }))
+    let (removed, count) = match update_presets_in(&dir, |list| {
+        let before = list.len();
+        list.retain(|x| x.id != id);
+        Ok((list.len() != before, list.len()))
+    }) {
+        Ok(result) => result,
+        Err(e) => return json_err_kind(request, &e),
+    };
+    json_ok(request, json!({ "removed": removed, "count": count }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::TestDir;
+
+    #[test]
+    fn concurrent_preset_updates_keep_every_successful_save() {
+        use std::sync::{Arc, Barrier};
+        let temp = TestDir::new("presets-concurrent");
+        let gate = Arc::new(Barrier::new(24));
+        let jobs: Vec<_> = (0..24)
+            .map(|i| {
+                let dir = temp.data();
+                let gate = Arc::clone(&gate);
+                std::thread::spawn(move || {
+                    let preset: RoutePreset = serde_json::from_value(json!({
+                        "id": format!("preset-{i}"), "name": format!("路线 {i}"),
+                        "distance": 2.0, "paceMin": 5.0, "paceMax": 8.0,
+                    }))
+                    .unwrap();
+                    gate.wait();
+                    update_presets_in(&dir, |list| {
+                        list.push(preset);
+                        Ok(())
+                    })
+                    .unwrap();
+                })
+            })
+            .collect();
+        for job in jobs {
+            job.join().unwrap();
+        }
+        let list = load_presets_in(&temp.data());
+        assert_eq!(list.len(), 24);
+        let ids: std::collections::HashSet<_> = list.iter().map(|item| &item.id).collect();
+        assert_eq!(ids.len(), 24);
+        let failed: Result<(), Error> = update_presets_in(&temp.data(), |items| {
+            items.clear();
+            Err(ErrorKind::client("模拟校验失败".into()))
+        });
+        assert!(failed.is_err());
+        assert_eq!(load_presets_in(&temp.data()).len(), 24);
+    }
 
     #[test]
     fn preset_roundtrip_save_and_load() {
@@ -224,7 +276,7 @@ mod tests {
             updated_at_ms: 0,
         };
         validate_preset(&mut p).unwrap();
-        assert!(!p.id.is_empty());
+        assert_ne!(p.id, "");
         save_presets_in(dir.home(), &[p.clone()]).unwrap();
         let loaded = load_presets_in(dir.home());
         assert_eq!(loaded.len(), 1);

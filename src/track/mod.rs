@@ -4481,7 +4481,7 @@ mod tests {
     }
 
     /// 真实学校配速带（[3.0, 10.0] 与 [5.0, 10.0]）下，主体段越界比例应远低于 15%
-    /// 告警线，且保留真机量级的 ΔtotalDis 起伏（不是匀速直线）。
+    /// 告警线，且保留真机量级的 `ΔtotalDis` 起伏（不是匀速直线）。
     #[test]
     fn school_speed_band_keeps_body_pace_in_range() {
         let path = oval_1683();

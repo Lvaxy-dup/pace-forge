@@ -65,6 +65,8 @@ thiserror = "2"
 serde.workspace = true
 serde_json.workspace = true
 tiny_http = "0.12"
+# 跨线程、跨进程的台账/预设事务锁；保持 Rust 1.88 兼容。
+fs2 = "0.4.3"
 ureq = { version = "2", default-features = false, features = ["json", "tls", "gzip", "native-certs"] }
 # 加密
 aes = "0.9"

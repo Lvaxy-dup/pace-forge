@@ -482,12 +482,9 @@ pub(crate) fn save_in_dir(dir: &Path, book: &Book) -> Result<(), Error> {
     let text = serde_json::to_string_pretty(&to_write)?;
     let p = dir.join("accounts.json");
 
-    // 先写临时文件再改名，避免写一半断电把库毁了
-    let tmp = p.with_extension("json.tmp");
-    write_file_private(&tmp, text.as_bytes())
-        .map_err(|e| ErrorKind::client(format!("写账号库失败: {e}")))?;
-    std::fs::rename(&tmp, &p).map_err(|e| ErrorKind::client(format!("替换账号库失败: {e}")))?;
-    Ok(())
+    // 原语已经使用独占临时文件并原子替换，不能再包一层固定的 accounts.json.tmp。
+    write_file_private(&p, text.as_bytes())
+        .map_err(|e| ErrorKind::client(format!("写账号库失败: {e}")))
 }
 
 /// 清掉本地所有账号的 token 并落盘。

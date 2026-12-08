@@ -68,22 +68,28 @@ pub(crate) fn handle_overview(request: tiny_http::Request, state: Shared) -> Res
         });
         match cur {
             Some((v, uid, cpu)) => (total, ready, disabled, cooling, Some(v), uid, cpu),
-            None => (total, ready, disabled, cooling, None, String::new(), String::new()),
+            None => (
+                total,
+                ready,
+                disabled,
+                cooling,
+                None,
+                String::new(),
+                String::new(),
+            ),
         }
     };
 
     let (pending, accepted, rejected) = if current_uid.is_empty() {
         (0usize, 0usize, 0usize)
     } else {
-        guard::Guard::open(&session::data_dir(), &current_uid)
-            .map(|g| {
-                let items = g.summaries();
-                let p = items.iter().filter(|x| x.state == "pending").count();
-                let a = items.iter().filter(|x| x.state == "accepted").count();
-                let r = items.iter().filter(|x| x.state == "rejected").count();
-                (p, a, r)
-            })
-            .unwrap_or((0, 0, 0))
+        guard::Guard::open(&session::data_dir(), &current_uid).map_or((0, 0, 0), |g| {
+            let items = g.summaries();
+            let p = items.iter().filter(|x| x.state == "pending").count();
+            let a = items.iter().filter(|x| x.state == "accepted").count();
+            let r = items.iter().filter(|x| x.state == "rejected").count();
+            (p, a, r)
+        })
     };
 
     let preset_count = crate::web::routes::presets::load_presets_in(&session::data_dir()).len();
@@ -373,17 +379,19 @@ pub(crate) fn handle_ai_submit(
     let Some(sport_id) = body.get("sportId").and_then(Value::as_i64) else {
         return json_err(request, "缺少 sportId");
     };
-    let mode_str = body
-        .get("mode")
-        .and_then(Value::as_str)
-        .unwrap_or("count");
+    let mode_str = body.get("mode").and_then(Value::as_str).unwrap_or("count");
     let Some(val) = body.get("value").and_then(Value::as_i64).filter(|&v| v > 0) else {
         return json_err(request, "次数或分钟数必须是正整数");
     };
     let mode = match mode_str {
         "minutes" => ai::AiMode::Minutes(val),
         "count" => ai::AiMode::Count(val),
-        other => return json_err(request, &format!("不支持的模式：{other}（仅 count / minutes）")),
+        other => {
+            return json_err(
+                request,
+                &format!("不支持的模式：{other}（仅 count / minutes）"),
+            );
+        }
     };
     let at_ms = body.get("atMs").and_then(Value::as_i64).filter(|&v| v > 0);
 

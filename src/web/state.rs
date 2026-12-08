@@ -39,6 +39,7 @@ pub(super) struct State {
     pub(super) current: Option<String>,
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum AccountSessionAction {
     Logout,
     Delete,
@@ -125,6 +126,44 @@ impl State {
         self.clients.get(id)
     }
 
+    /// 在同一次持锁读取中校验账号并固定提交使用的客户端。
+    pub(super) fn submission_context(
+        &self,
+        expect_id: Option<&str>,
+    ) -> Result<(String, Client), Error> {
+        let id = self
+            .current
+            .as_deref()
+            .ok_or_else(|| ErrorKind::Auth("请先登录".into()))?;
+        if let Some(want) = expect_id.filter(|want| *want != id) {
+            return Err(ErrorKind::client(format!(
+                "当前登录的是 {id}，不是 expectUid 指定的 {want}，已拒绝提交"
+            )));
+        }
+        if !self.logged_in() {
+            return Err(ErrorKind::Auth("请先登录".into()));
+        }
+        let client = self
+            .client_of(id)
+            .ok_or_else(|| ErrorKind::Auth("当前账号没有可用会话，请重新登录".into()))?;
+        Ok((id.to_string(), client.clone()))
+    }
+
+    /// 更新实际提交账号，期间切换当前账号不改变提交归属。
+    pub(super) fn mark_submitted(
+        &mut self,
+        dir: &Path,
+        id: &str,
+        now_ms: i64,
+    ) -> Result<(), Error> {
+        let account = self
+            .book
+            .get_mut(id)
+            .ok_or_else(|| ErrorKind::client("提交期间账号已移除，未更新本地提交时间".into()))?;
+        account.last_submit_ms = now_ms;
+        accounts::save_in_dir(dir, &self.book)
+    }
+
     /// 用新登录结果更新一个账号。
     pub(super) fn apply_login(&mut self, id: &str, p: &UserProfile) {
         if let Some(a) = self.book.get_mut(id) {
@@ -165,6 +204,43 @@ impl State {
         if let Err(e) = crate::api::accounts::save(&self.book) {
             eprintln!("保存账号库失败: {e}");
         }
+    }
+
+    /// 安装导入的账号库，并同步 CLI 会话，避免重启时恢复被覆盖的旧账号。
+    pub(super) fn install_account_book(
+        &mut self,
+        dir: &Path,
+        book: accounts::Book,
+        current: Option<String>,
+    ) -> Result<(), Error> {
+        let current = current.filter(|id| book.get(id).is_some()).or_else(|| {
+            book.accounts
+                .iter()
+                .find(|a| a.logged_in())
+                .or_else(|| book.accounts.first())
+                .map(|a| a.id.clone())
+        });
+        // 先消除旧缓存：即使随后保存失败，旧账号的凭据仍完整保留在旧账号库里。
+        session::clear_session_if_below(dir, |_| true)?;
+        accounts::save_in_dir(dir, &book)?;
+        self.book = book;
+        self.current = current;
+        self.clients.clear();
+        if let Some(account) = self.current_account().filter(|a| a.logged_in()) {
+            session::save_session_below(
+                dir,
+                &session::Session {
+                    uid: account.uid.clone(),
+                    token: account.token.clone(),
+                    unid: account.unid.clone(),
+                    username: account.username.clone(),
+                    name: account.name.clone(),
+                    campus_name: account.school.clone(),
+                    ..Default::default()
+                },
+            )?;
+        }
+        Ok(())
     }
 
     pub(super) fn end_account_session(
@@ -256,23 +332,83 @@ pub(super) fn session_owner(book: &accounts::Book, cached: &session::Session) ->
         })
 }
 
-/// 对某个账号发一次服务端退出，失败也返回 false 而不是报错。
-///
-/// 优先用内存里的 client；没有（进程刚重启、或者这个账号还没被激活过）
-/// 就用存盘的 uid/token 临时建一个，只为发这一个请求。
-///
-/// 这一步不能省。重启后直接删账号时内存里没有 client，如果就此跳过，
-/// 服务端会话仍然活着，账号在服务端还是「已登录」——下次登录 10121 并
-/// 锁一小时。用户视角就是「我明明删了，怎么还锁我」。
-pub(super) fn remote_logout(state: &mut State, id: &str) -> bool {
-    if let Some(client) = state.clients.get_mut(id) {
-        return crate::api::login::logout(client).unwrap_or(false);
-    }
-    let Some(account) = state.book.get(id).filter(|account| account.logged_in()) else {
+/// 一次退出或删除的结果；未确认远端退出时删除请求可要求显式确认。
+pub(super) struct EndSessionResult {
+    pub(super) remote: bool,
+    pub(super) was_current: bool,
+    pub(super) outcome: EndSessionOutcome,
+}
+
+/// 会话操作可能完成、没有目标，或等待用户确认强制删除。
+pub(super) enum EndSessionOutcome {
+    Ended,
+    NotFound,
+    NeedsConfirmation,
+}
+
+/// 使用固定的会话快照请求远端，网络失败时保留原凭据。
+pub(super) fn remote_logout(account: &accounts::Account, client: Option<Client>) -> bool {
+    if account.token.is_empty() {
         return false;
-    };
-    let mut client = make_client(&account.uid, &account.token, &account.unid);
+    }
+    let mut client =
+        client.unwrap_or_else(|| make_client(&account.uid, &account.token, &account.unid));
     crate::api::login::logout(&mut client).unwrap_or(false)
+}
+
+/// 网络请求放在全局状态锁外；重新加锁后只结束同一份登录态。
+pub(super) fn end_session_with(
+    state: &Shared,
+    dir: &Path,
+    id: &str,
+    action: AccountSessionAction,
+    force: bool,
+    logout: impl FnOnce(&accounts::Account, Option<Client>) -> bool,
+) -> Result<EndSessionResult, Error> {
+    let (account, client) = {
+        let st = lock_state(state);
+        let Some(account) = st.book.get(id) else {
+            if matches!(action, AccountSessionAction::Delete) {
+                return Ok(EndSessionResult {
+                    remote: false,
+                    was_current: false,
+                    outcome: EndSessionOutcome::NotFound,
+                });
+            }
+            return Err(ErrorKind::client("账号不存在".into()));
+        };
+        (account.clone(), st.client_of(id).cloned())
+    };
+    let remote = logout(&account, client);
+    let mut st = lock_state(state);
+    let current = st
+        .book
+        .get(id)
+        .ok_or_else(|| ErrorKind::client("退出期间账号已移除，请刷新页面".into()))?;
+    if current.uid != account.uid || current.token != account.token || current.unid != account.unid
+    {
+        return Err(ErrorKind::client(
+            "退出期间登录态已更新，已保留新会话，请刷新后重试".into(),
+        ));
+    }
+    if !account.token.is_empty() && !remote && !force {
+        if matches!(action, AccountSessionAction::Logout) {
+            return Err(ErrorKind::network(
+                "服务端未确认退出，已保留本地会话，请检查网络后重试".into(),
+            ));
+        }
+        return Ok(EndSessionResult {
+            remote,
+            was_current: false,
+            outcome: EndSessionOutcome::NeedsConfirmation,
+        });
+    }
+    let was_current = st.end_account_session(dir, id, action)?;
+    Ok(EndSessionResult {
+        remote,
+        was_current,
+        outcome: EndSessionOutcome::Ended,
+    })
 }
 
 pub(super) fn make_client(uid: &str, token: &str, unid: &str) -> Client {
@@ -373,6 +509,108 @@ mod tests {
             ..Default::default()
         };
         session::save_session_below(dir, &cached).unwrap();
+    }
+
+    #[test]
+    fn submission_stays_bound_to_the_validated_account_after_switching() {
+        let (temp, mut state) = fixture("submission-account-binding");
+        let mut client = Client::new(DeviceProfile::for_account_in(temp.home(), "user-a"));
+        client.creds.uid = Some("uid-a".into());
+        state.clients.insert("first".into(), client);
+        assert!(state.submission_context(Some("second")).is_err());
+        let (id, client) = state.submission_context(Some("first")).unwrap();
+        assert_eq!(client.creds.uid.as_deref(), Some("uid-a"));
+        state.current = Some("second".into());
+        state.mark_submitted(&temp.data(), &id, 123_456).unwrap();
+        let restored = accounts::load_in_dir(&temp.data());
+        assert_eq!(restored.get("first").unwrap().last_submit_ms, 123_456);
+        assert_eq!(restored.get("second").unwrap().last_submit_ms, 0);
+    }
+
+    #[test]
+    fn failed_remote_logout_preserves_credentials_and_releases_the_state_lock() {
+        let (temp, state) = fixture("logout-network-failure");
+        cache_session(&temp.data(), "uid-a", "user-a");
+        let state = Arc::new(Mutex::new(state));
+        let result = end_session_with(
+            &state,
+            &temp.data(),
+            "first",
+            AccountSessionAction::Logout,
+            false,
+            |_, _| {
+                assert!(state.try_lock().is_ok(), "网络调用期间不持有全局状态锁");
+                false
+            },
+        );
+        assert!(matches!(result, Err(ErrorKind::Network(_))));
+        assert!(lock_state(&state).book.get("first").unwrap().logged_in());
+        assert!(
+            restore_account_book(&temp.data())
+                .get("first")
+                .unwrap()
+                .logged_in()
+        );
+        assert!(session::load_session_below(&temp.data()).is_valid());
+    }
+
+    #[test]
+    fn confirmed_logout_only_clears_the_original_session() {
+        let (temp, state) = fixture("logout-session-changed");
+        let state = Arc::new(Mutex::new(state));
+        let result = end_session_with(
+            &state,
+            &temp.data(),
+            "first",
+            AccountSessionAction::Logout,
+            false,
+            |_, _| {
+                lock_state(&state).book.get_mut("first").unwrap().token = "new-session".into();
+                true
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            lock_state(&state).book.get("first").unwrap().token,
+            "new-session"
+        );
+        let result = end_session_with(
+            &state,
+            &temp.data(),
+            "first",
+            AccountSessionAction::Logout,
+            false,
+            |_, _| true,
+        )
+        .unwrap();
+        assert!(result.remote);
+        assert!(result.was_current);
+        assert!(!lock_state(&state).book.get("first").unwrap().logged_in());
+        assert!(
+            !restore_account_book(&temp.data())
+                .get("first")
+                .unwrap()
+                .logged_in()
+        );
+    }
+
+    #[test]
+    fn imported_book_replaces_the_legacy_session_before_restart() {
+        let (temp, mut state) = fixture("backup-restart");
+        let dir = temp.data();
+        cache_session(&dir, "uid-a", "user-a");
+        let mut imported = accounts::Book::default();
+        imported.upsert(saved_account("imported", "uid-imported", "user-imported"));
+        state.install_account_book(&dir, imported, None).unwrap();
+        let restored = restore_account_book(&dir);
+        assert_eq!(restored.accounts.len(), 1);
+        assert!(restored.get("first").is_none());
+        assert_eq!(session::load_session_below(&dir).uid, "uid-imported");
+        state
+            .install_account_book(&dir, accounts::Book::default(), None)
+            .unwrap();
+        assert!(restore_account_book(&dir).accounts.is_empty());
+        assert!(!dir.join("session.json").exists());
     }
 
     #[test]

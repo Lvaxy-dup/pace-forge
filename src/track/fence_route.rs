@@ -1874,7 +1874,7 @@ mod tests {
     }
 
     /// 后一个打卡点离原折线很远（如 68~75m）且相邻下标紧挨前一个点时，
-    /// `nudge_to` 的邻域平滑绝不能把前一个已钉好的点拽偏（复现新校区 P3 偏 22.7m 的 CP_MISS）。
+    /// `nudge_to` 的邻域平滑绝不能把前一个已钉好的点拽偏（复现新校区 P3 偏 22.7m 的 `CP_MISS`）。
     #[test]
     fn pin_checkpoints_in_order_preserves_earlier_pins_under_large_nudge() {
         let mlat = m_per_deg_lat(34.17);

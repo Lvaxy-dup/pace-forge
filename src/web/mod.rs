@@ -26,25 +26,23 @@ use std::sync::{Arc, Mutex};
 use serde_json::json;
 use tiny_http::{Method, Response, Server};
 
-use crate::api::session;
 use crate::error::{Error, ErrorKind};
 use crate::web::assets::{INDEX_HTML, STATIC_ASSETS};
 use crate::web::console_auth::{auth_token, check_auth, origin_matches_host};
 use crate::web::http::{
-    header, json_err, json_err_code, json_err_kind, json_ok, query_param, read_json, respond_json,
-    respond_static,
+    header, json_err, json_err_code, json_ok, query_param, read_json, respond_json, respond_static,
 };
-use crate::web::state::{AccountSessionAction, Shared, State, lock_state};
+use crate::web::state::{Shared, State, lock_state};
 use routes::{
     handle_accounts, handle_add_account, handle_ai_list, handle_ai_records, handle_ai_submit,
     handle_audit, handle_backup_export, handle_backup_import, handle_batch, handle_blockers_get,
     handle_blockers_put, handle_cheat, handle_del_account, handle_device_auto, handle_device_get,
     handle_device_put, handle_egress_put, handle_fences, handle_gmttime, handle_login,
-    handle_login_all,
-    handle_login_one, handle_logout_one, handle_netcheck, handle_obs_fetch, handle_overview,
-    handle_plan, handle_points, handle_presets_delete, handle_presets_get, handle_presets_save,
-    handle_raw, handle_recommend, handle_record_detail, handle_records, handle_run,
-    handle_semester, handle_starttimes, handle_submissions, handle_switch, handle_toggle,
+    handle_login_all, handle_login_one, handle_logout_one, handle_netcheck, handle_obs_fetch,
+    handle_overview, handle_plan, handle_points, handle_presets_delete, handle_presets_get,
+    handle_presets_save, handle_raw, handle_recommend, handle_record_detail, handle_records,
+    handle_run, handle_semester, handle_starttimes, handle_submissions, handle_switch,
+    handle_toggle,
 };
 
 /// 同时在处理的请求上限。
@@ -203,20 +201,11 @@ fn handle(mut request: tiny_http::Request, state: Shared) -> Result<(), Error> {
             //
             // 顺序不能反：只清本地的话服务端会话还活着，账号被标记为已登录，
             // 再登录会拿到 10121（已在其他设备登录），而且锁一小时。
-            let mut st = lock_state(&state);
-            let Some(id) = st.current.clone() else {
+            let current = lock_state(&state).current.clone();
+            let Some(id) = current else {
                 return json_ok(request, json!({"ok": true, "remoteLogout": false}));
             };
-            let remote = st
-                .clients
-                .get_mut(&id)
-                .is_some_and(|client| crate::api::login::logout(client).unwrap_or(false));
-            if let Err(error) =
-                st.end_account_session(&session::data_dir(), &id, AccountSessionAction::Logout)
-            {
-                return json_err_kind(request, &error);
-            }
-            json_ok(request, json!({"ok": true, "remoteLogout": remote}))
+            handle_logout_one(request, state, &id)
         }
         (Method::Post, "/api/plan") => {
             // body 坏掉是客户端问题，必须回 400 + 具体原因；早先经 `?` 上抛

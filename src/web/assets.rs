@@ -128,7 +128,10 @@ mod tests {
         for needle in ["src=\"http", "href=\"http", "url(http", "<script>"] {
             assert!(!INDEX_HTML.contains(needle), "骨架出现禁用片段: {needle}");
         }
-        assert!(INDEX_HTML.contains("id=\"root\""), "缺少 React 挂载点 #root");
+        assert!(
+            INDEX_HTML.contains("id=\"root\""),
+            "缺少 React 挂载点 #root"
+        );
     }
 
     fn css_referenced_vendor_paths() -> Vec<String> {

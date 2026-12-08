@@ -22,7 +22,7 @@ use crate::api::{accounts, client, egress, session};
 use crate::error::{Error, ErrorKind};
 use crate::track::roadnet;
 use crate::web::http::{json_err, json_err_kind, json_ok};
-use crate::web::routes::presets::{RoutePreset, load_presets_in, save_presets_in};
+use crate::web::routes::presets::{RoutePreset, load_presets_in, update_presets_in};
 use crate::web::state::{Shared, lock_state};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -238,7 +238,9 @@ fn open_backup(content: &str, passphrase: &str) -> Result<BackupPayload, Error> 
     let actual_mac = hmac_sha256(&mac_key, &mac_input);
 
     if !ct_eq_bytes(&actual_mac, expected_mac) {
-        return Err(ErrorKind::client("解密失败：备份口令错误或文件已被篡改".into()));
+        return Err(ErrorKind::client(
+            "解密失败：备份口令错误或文件已被篡改".into(),
+        ));
     }
 
     let pt = Dec::new(&enc_key.into(), &iv.into())
@@ -262,10 +264,7 @@ pub(crate) fn handle_backup_export(
     state: Shared,
     body: &Value,
 ) -> Result<(), Error> {
-    let passphrase = body
-        .get("passphrase")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let passphrase = body.get("passphrase").and_then(Value::as_str).unwrap_or("");
     if passphrase.chars().count() < MIN_PASSPHRASE_CHARS {
         return json_err(
             request,
@@ -325,8 +324,7 @@ pub(crate) fn handle_backup_export(
 
     let blockers = roadnet::load_local_blockers();
     let presets = load_presets_in(&dir);
-    let egress_proxy = egress::current_proxy()
-        .and_then(|raw| egress::parse_proxy(&raw).ok());
+    let egress_proxy = egress::current_proxy().and_then(|raw| egress::parse_proxy(&raw).ok());
 
     let now_ms = crate::crypto::envelope::now_ms();
     let payload = BackupPayload {
@@ -345,7 +343,8 @@ pub(crate) fn handle_backup_export(
         Err(e) => return json_err_kind(request, &e),
     };
 
-    let (y, m, d, _) = crate::api::obs::civil_from_days((now_ms / 1000 + 8 * 3600).div_euclid(86_400), 0);
+    let (y, m, d, _) =
+        crate::api::obs::civil_from_days((now_ms / 1000 + 8 * 3600).div_euclid(86_400), 0);
     let filename = format!("pace-forge-backup-{y:04}{m:02}{d:02}.pfbackup");
 
     json_ok(
@@ -371,10 +370,7 @@ pub(crate) fn handle_backup_import(
     state: Shared,
     body: &Value,
 ) -> Result<(), Error> {
-    let passphrase = body
-        .get("passphrase")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let passphrase = body.get("passphrase").and_then(Value::as_str).unwrap_or("");
     let content = body.get("content").and_then(Value::as_str).unwrap_or("");
     let overwrite = body
         .get("overwrite")
@@ -396,29 +392,35 @@ pub(crate) fn handle_backup_import(
     // 1. 先恢复设备 ID 与机型（必须在重建 client 之前完成，保证恢复后立即生效且防 10121）
     let mut restored_device_ids = 0usize;
     for (scope, did) in &payload.device_ids {
-        if client::write_device_id_in(&home, scope, did).is_ok() {
-            restored_device_ids += 1;
+        if let Err(e) = client::write_device_id_in(&home, scope, did) {
+            return json_err_kind(request, &e);
         }
+        restored_device_ids += 1;
     }
     let mut restored_models = 0usize;
     for (scope, model) in &payload.device_models {
-        if client::save_account_model_in(&home, scope, Some(model)).is_ok() {
-            restored_models += 1;
+        if let Err(e) = client::save_account_model_in(&home, scope, Some(model)) {
+            return json_err_kind(request, &e);
         }
+        restored_models += 1;
     }
 
     // 2. 恢复账号库（用当前新机器的 machine_key 重新加密密码）
     let mut imported_accounts = 0usize;
     {
         let mut st = lock_state(&state);
-        if overwrite {
-            st.book.accounts.clear();
-            st.clients.clear();
-            st.current = None;
-        }
+        let mut book = if overwrite {
+            accounts::Book::default()
+        } else {
+            st.book.clone()
+        };
+        let current = if overwrite { None } else { st.current.clone() };
         for ba in &payload.accounts {
             let enc = match &ba.password {
-                Some(pw) if !pw.is_empty() => accounts::seal_password(pw).unwrap_or_default(),
+                Some(pw) if !pw.is_empty() => match accounts::seal_password(pw) {
+                    Ok(enc) => enc,
+                    Err(e) => return json_err_kind(request, &e),
+                },
                 _ => String::new(),
             };
             let acc = accounts::Account {
@@ -434,52 +436,58 @@ pub(crate) fn handle_backup_import(
                 last_submit_ms: ba.last_submit_ms,
                 enabled: ba.enabled,
             };
-            st.book.upsert(acc);
+            book.upsert(acc);
             imported_accounts += 1;
         }
-        if let Err(e) = accounts::save(&st.book) {
-            return json_err_kind(request, &e);
-        }
+        let installed = st.install_account_book(&dir, book, current);
+        // 账号库已落盘但兼容会话保存失败时，内存仍需能使用已导入的账号。
         st.rebuild_all_clients();
-        if st.current.is_none() {
-            st.current = st
-                .book
-                .accounts
-                .iter()
-                .find(|a| a.logged_in())
-                .or_else(|| st.book.accounts.first())
-                .map(|a| a.id.clone());
+        if let Err(e) = installed {
+            return json_err_kind(request, &e);
         }
     }
 
     // 3. 恢复建筑禁区
     let mut restored_blockers = 0usize;
-    if !payload.blockers.is_empty() && roadnet::save_local_blockers(&payload.blockers).is_ok() {
+    if overwrite || !payload.blockers.is_empty() {
+        if let Err(e) = roadnet::save_local_blockers(&payload.blockers) {
+            return json_err_kind(request, &e);
+        }
         restored_blockers = payload.blockers.len();
     }
 
     // 4. 合并或覆盖路线预设
     let mut restored_presets = 0usize;
-    if !payload.presets.is_empty() {
-        let mut existing = if overwrite {
-            Vec::new()
-        } else {
-            load_presets_in(&dir)
-        };
-        for p in &payload.presets {
-            if let Some(slot) = existing.iter_mut().find(|x| x.id == p.id) {
-                *slot = p.clone();
-            } else if existing.len() < 50 {
-                existing.push(p.clone());
+    if overwrite || !payload.presets.is_empty() {
+        let restored = update_presets_in(&dir, |existing| {
+            if overwrite {
+                existing.clear();
             }
-            restored_presets += 1;
+            for p in &payload.presets {
+                if let Some(slot) = existing.iter_mut().find(|x| x.id == p.id) {
+                    *slot = p.clone();
+                } else {
+                    if existing.len() >= 50 {
+                        return Err(ErrorKind::client(
+                            "导入后路线预设超过 50 条，请先清理旧预设".into(),
+                        ));
+                    }
+                    existing.push(p.clone());
+                }
+            }
+            Ok(payload.presets.len())
+        });
+        match restored {
+            Ok(count) => restored_presets = count,
+            Err(e) => return json_err_kind(request, &e),
         }
-        let _ = save_presets_in(&dir, &existing);
     }
 
     // 5. 恢复出口代理（可选）
-    if let Some(proxy) = &payload.egress_proxy {
-        let _ = egress::save_proxy(Some(proxy));
+    if overwrite || payload.egress_proxy.is_some() {
+        if let Err(e) = egress::save_proxy(payload.egress_proxy.as_deref()) {
+            return json_err_kind(request, &e);
+        }
         let mut st = lock_state(&state);
         st.rebuild_all_clients();
     }
@@ -503,7 +511,7 @@ mod tests {
     fn sample_payload() -> BackupPayload {
         let mut dids = BTreeMap::new();
         dids.insert(
-            "13800138000".into(),
+            "13800000000".into(),
             "0123456789abcdef0123456789abcdef".into(),
         );
         BackupPayload {
@@ -511,7 +519,7 @@ mod tests {
             exported_at_ms: 1_760_000_000_000,
             accounts: vec![BackupAccount {
                 id: "1001".into(),
-                username: "13800138000".into(),
+                username: "13800000000".into(),
                 password: Some("Secret#123".into()),
                 uid: "1001".into(),
                 token: "tok-abc".into(),
@@ -539,7 +547,7 @@ mod tests {
         assert_eq!(opened.accounts.len(), 1);
         assert_eq!(opened.accounts[0].password.as_deref(), Some("Secret#123"));
         assert_eq!(
-            opened.device_ids.get("13800138000").map(String::as_str),
+            opened.device_ids.get("13800000000").map(String::as_str),
             Some("0123456789abcdef0123456789abcdef")
         );
     }

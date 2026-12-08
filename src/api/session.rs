@@ -150,6 +150,32 @@ pub(crate) fn ensure_dir(dir: &Path) -> Result<(), Error> {
         .map_err(|e| ErrorKind::client(format!("建目录 {} 失败: {e}", dir.display())))
 }
 
+/// 锁定目标文件对应的稳定旁路文件；句柄关闭或进程退出时自动释放。
+///
+/// 不删除锁文件：删除后重建会让并发进程锁住不同 inode。数据文件可以原子替换，
+/// 锁文件始终保持同一个身份。调用方在持锁期间完成整个读取、修改、写入事务。
+pub(crate) fn lock_file(path: &Path) -> Result<std::fs::File, Error> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        ensure_dir(parent)?;
+    }
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".lock");
+    let lock_path = path.with_file_name(name);
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(&lock_path)
+        .map_err(|e| ErrorKind::client(format!("打开事务锁 {} 失败: {e}", lock_path.display())))?;
+    fs2::FileExt::lock_exclusive(&file)
+        .map_err(|e| ErrorKind::client(format!("获取事务锁 {} 失败: {e}", lock_path.display())))?;
+    Ok(file)
+}
+
 /// 以 0600 权限写一个文件，**自动建父目录**。
 ///
 /// 用 `File::create` + `set_permissions` 而不是 `fs::write`：`fs::write` 吃
@@ -183,14 +209,16 @@ pub(crate) fn write_file_private(path: &Path, data: &[u8]) -> Result<(), Error> 
         use std::os::unix::fs::OpenOptionsExt;
         std::fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
             .open(&tmp)
             .map_err(|e| ErrorKind::client(format!("写入 {} 失败: {e}", tmp.display())))?
     };
     #[cfg(not(unix))]
-    let mut f = std::fs::File::create(&tmp)
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
         .map_err(|e| ErrorKind::client(format!("写入 {} 失败: {e}", tmp.display())))?;
     use std::io::Write;
     let write_res = f.write_all(data).and_then(|()| f.sync_all());
@@ -212,12 +240,15 @@ pub(crate) fn write_file_private(path: &Path, data: &[u8]) -> Result<(), Error> 
     Ok(())
 }
 
-/// 目标文件同目录下的临时文件名（带 pid，避免并发写互相覆盖）。
+/// 每次写入独占一个同目录临时文件，线程和进程之间都不复用。
 fn temp_sibling(path: &Path) -> std::path::PathBuf {
-    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("pf");
-    let mut p = path.to_path_buf();
-    p.set_file_name(format!("{name}.tmp{}", std::process::id()));
-    p
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(
+        ".tmp{}-{:032x}",
+        std::process::id(),
+        rand::random::<u128>()
+    ));
+    path.with_file_name(name)
 }
 
 fn read_json_below<T: serde::de::DeserializeOwned>(
@@ -272,6 +303,7 @@ pub fn save_session(s: &Session) -> Result<(), Error> {
 
 /// 同上，但数据目录由调用方指定。
 pub(crate) fn save_session_below(dir: &Path, s: &Session) -> Result<(), Error> {
+    let _lock = lock_file(&dir.join("session.json"))?;
     write_json_below(dir, "session.json", s)
 }
 
@@ -285,7 +317,7 @@ pub fn clear_session() {
 /// **测试必须用这个而不是 `clear_session()`**：`clear_session()` 删的是真实
 /// `$HOME/.pace-forge/session.json`，测试里调用它等于把用户的登录态删掉。
 pub(crate) fn clear_session_below(dir: &Path) {
-    let _ = remove_session_file(dir);
+    let _ = lock_file(&dir.join("session.json")).and_then(|_lock| remove_session_file(dir));
 }
 
 /// 清理符合条件的兼容会话，保留其他账号的会话。
@@ -293,6 +325,7 @@ pub(crate) fn clear_session_if_below(
     dir: &Path,
     belongs_to_account: impl FnOnce(&Session) -> bool,
 ) -> Result<(), Error> {
+    let _lock = lock_file(&dir.join("session.json"))?;
     if read_json_below::<Session>(dir, "session.json")?
         .as_ref()
         .is_some_and(belongs_to_account)
@@ -318,6 +351,38 @@ fn remove_session_file(dir: &Path) -> Result<(), Error> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn concurrent_atomic_writes_never_share_or_truncate_temporary_files() {
+        use std::sync::{Arc, Barrier};
+        let temp = crate::test_support::TestDir::new("atomic-writes");
+        let path = temp.data().join("atomic.json");
+        write_file_private(&path, &vec![0; 4096]).unwrap();
+        let gate = Arc::new(Barrier::new(8));
+        let jobs: Vec<_> = (0u8..8)
+            .map(|i| {
+                let path = path.clone();
+                let gate = Arc::clone(&gate);
+                std::thread::spawn(move || {
+                    gate.wait();
+                    for _ in 0..20 {
+                        write_file_private(&path, &vec![i; 4096]).unwrap();
+                        let bytes = std::fs::read(&path).unwrap();
+                        assert_eq!(bytes.len(), 4096);
+                        assert!(bytes.iter().all(|byte| *byte == bytes[0]));
+                    }
+                })
+            })
+            .collect();
+        for job in jobs {
+            job.join().unwrap();
+        }
+        assert_eq!(
+            std::fs::read_dir(temp.data()).unwrap().count(),
+            1,
+            "不遗留临时文件"
+        );
+    }
 
     /// 一次性隔离目录：`$TMPDIR/pace-forge-test-<tag>-<pid>-<seq>-<nanos>`。
     ///
@@ -460,7 +525,7 @@ mod tests {
         #[cfg(windows)]
         let raw = {
             use std::os::windows::ffi::OsStringExt;
-            OsString::from_wide(&[b'C' as u16, b':' as u16, b'\\' as u16, 0xd800])
+            OsString::from_wide(&[u16::from(b'C'), u16::from(b':'), u16::from(b'\\'), 0xd800])
         };
 
         assert!(raw.to_str().is_none());

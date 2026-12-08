@@ -19,8 +19,8 @@
 //! 进程在中间崩了，下次启动读到的就是 `pending`——**保持未知，不自动重试**。
 //! 「查不到」不等于「没入账」，这条区别是整套逻辑的立足点。
 //!
-//! 台账按 uid 分文件，不同账号互不影响；同机多进程由 `O_APPEND` 的原子性兜底
-//! （每行一个独立事件，写一行是一次 `write`，不会互相截断）。
+//! 台账按 uid 分文件。每次变更先获取跨线程/进程文件锁，重新读取最新事件后
+//! 再检查并追加；锁随句柄释放，进程崩溃不会留下无法解除的占位。
 
 use crate::error::{Error, ErrorKind};
 use serde::{Deserialize, Serialize};
@@ -118,6 +118,10 @@ impl Guard {
     /// 与本机 IO，调用方按类别决定提示与是否重试。
     pub fn open(data_dir: &Path, uid: &str) -> Result<Self, Error> {
         let path = Self::path_for(data_dir, uid);
+        Self::read(path)
+    }
+
+    fn read(path: PathBuf) -> Result<Self, Error> {
         let mut attempts: Vec<Attempt> = Vec::new();
         if path.exists() {
             let text = std::fs::read_to_string(&path).map_err(|e| {
@@ -197,10 +201,11 @@ impl Guard {
             .map_err(|e| {
                 ErrorKind::client(format!("打开提交台账 {} 失败: {e}", self.path.display()))
             })?;
-        // 整行一次写出：O_APPEND 下单次 write 是原子的，多进程不会交错。
+        // 调用方持有台账事务锁，检查与整行追加之间没有其他写入者。
         f.write_all(line.as_bytes())
             .map_err(|e| ErrorKind::client(format!("写提交台账失败: {e}")))?;
-        f.sync_all().ok();
+        f.sync_all()
+            .map_err(|e| ErrorKind::client(format!("同步提交台账失败: {e}")))?;
         Self::apply(&mut self.attempts, ev);
         Ok(())
     }
@@ -226,7 +231,7 @@ impl Guard {
                 }
             })
             .collect();
-        out.sort_by(|a, b| b.start_ms.cmp(&a.start_ms));
+        out.sort_by_key(|a| std::cmp::Reverse(a.start_ms));
         out
     }
 
@@ -305,6 +310,8 @@ impl Guard {
     /// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
     /// 与本机 IO，调用方按类别决定提示与是否重试。
     pub fn begin(&mut self, uuid: &str, start_ms: i64, stop_ms: i64) -> Result<(), Error> {
+        let _lock = super::session::lock_file(&self.path)?;
+        *self = Self::read(self.path.clone())?;
         self.check(start_ms, stop_ms)?;
         self.append(Event::Pending {
             uuid: uuid.to_string(),
@@ -320,6 +327,8 @@ impl Guard {
     /// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
     /// 与本机 IO，调用方按类别决定提示与是否重试。
     pub fn accepted(&mut self, uuid: &str, rrid: i64) -> Result<(), Error> {
+        let _lock = super::session::lock_file(&self.path)?;
+        *self = Self::read(self.path.clone())?;
         self.append(Event::Accepted {
             uuid: uuid.to_string(),
             rrid,
@@ -335,6 +344,8 @@ impl Guard {
     /// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
     /// 与本机 IO，调用方按类别决定提示与是否重试。
     pub fn rejected(&mut self, uuid: &str) -> Result<(), Error> {
+        let _lock = super::session::lock_file(&self.path)?;
+        *self = Self::read(self.path.clone())?;
         self.append(Event::Rejected {
             uuid: uuid.to_string(),
         })
@@ -409,6 +420,46 @@ mod tests {
 
     const H: i64 = 3_600_000;
     const T0: i64 = 1_700_000_000_000;
+
+    #[test]
+    fn stale_snapshot_cannot_reserve_an_overlapping_range() {
+        let temp = crate::test_support::TestDir::new("guard-stale");
+        let dir = temp.data();
+        let mut first = Guard::open(&dir, "u1").unwrap();
+        let mut stale = Guard::open(&dir, "u1").unwrap();
+        first.begin("first", T0, T0 + H).unwrap();
+        assert!(stale.begin("second", T0, T0 + H).is_err());
+        first.rejected("first").unwrap();
+        // 释放也必须从最新台账读取，不能被另一个实例的旧 pending 卡住。
+        stale.begin("second", T0, T0 + H).unwrap();
+    }
+
+    #[test]
+    fn concurrent_reservations_allow_only_one_submission() {
+        use std::sync::{Arc, Barrier};
+        let temp = crate::test_support::TestDir::new("guard-concurrent");
+        let gate = Arc::new(Barrier::new(12));
+        let jobs: Vec<_> = (0..12)
+            .map(|i| {
+                let gate = Arc::clone(&gate);
+                let mut guard = Guard::open(&temp.data(), "u1").unwrap();
+                std::thread::spawn(move || {
+                    gate.wait();
+                    guard.begin(&format!("attempt-{i}"), T0, T0 + H).is_ok()
+                })
+            })
+            .collect();
+        let accepted = jobs
+            .into_iter()
+            .map(|job| job.join().unwrap())
+            .filter(|ok| *ok)
+            .count();
+        assert_eq!(accepted, 1);
+        assert_eq!(
+            Guard::open(&temp.data(), "u1").unwrap().summaries().len(),
+            1
+        );
+    }
 
     #[test]
     fn empty_ledger_allows_first_submission() {

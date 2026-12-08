@@ -6,10 +6,7 @@
     clippy::cast_possible_truncation,
     reason = "小时、分钟与海拔取整后的值域远小于 i64/u32 边界"
 )]
-#![allow(
-    clippy::cast_sign_loss,
-    reason = "时间取模后均为非负数再转 u32"
-)]
+#![allow(clippy::cast_sign_loss, reason = "时间取模后均为非负数再转 u32")]
 #![allow(
     clippy::needless_pass_by_value,
     reason = "参数按值收是路由处理器接口约定"
@@ -29,8 +26,8 @@
 //! 5. **真实海拔区间**：优先提取历史记录实测海拔，否则按经纬度地理高程分区推算，告别写死 150m；
 //! 6. **安全起跑时刻 / 锚点 / 跑道道次 / 路网开关**：深夜自动切回白天安全时段、反填坐标自动纠正、缺锚点自动从围栏或历史记录补全。
 
-use crate::api::{audit, coord, crosscheck, fence, gmttime, policy, records};
 use crate::api::policy::PolicyInfo;
+use crate::api::{audit, coord, crosscheck, fence, gmttime, policy, records};
 use crate::error::Error;
 use crate::track::biomech::gait;
 use crate::track::{REAL_DEVICE_STARTUP_DIST_RATIO, STARTUP_RATIO, startup_sec};
@@ -231,8 +228,7 @@ fn pick_best_band(candidates: &[f64]) -> Option<(f64, f64, f64)> {
 #[must_use]
 pub(crate) fn estimate_altitude_from_geo(lat: f64, lng: f64) -> (i64, i64) {
     // 青藏高原
-    if (27.0..=38.5).contains(&lat) && (78.0..=101.5).contains(&lng) && (lng < 99.5 || lat > 31.5)
-    {
+    if (27.0..=38.5).contains(&lat) && (78.0..=101.5).contains(&lng) && (lng < 99.5 || lat > 31.5) {
         return (3615, 3645);
     }
     // 云贵高原
@@ -367,7 +363,10 @@ fn extract_detail_alt_and_anchor(detail: &Value) -> DetailAltAndAnchor {
     };
     let arr = match raw_points {
         Some(Value::Array(a)) => Some(a.as_slice()),
-        _ => parsed_owned.as_ref().and_then(Value::as_array).map(Vec::as_slice),
+        _ => parsed_owned
+            .as_ref()
+            .and_then(Value::as_array)
+            .map(Vec::as_slice),
     };
     let Some(items) = arr else {
         return (None, None);
@@ -377,7 +376,10 @@ fn extract_detail_alt_and_anchor(detail: &Value) -> DetailAltAndAnchor {
     let mut first_gcj: Option<(f64, f64)> = None;
     for item in items {
         if first_gcj.is_none() {
-            let glat = item.get("gLat").or_else(|| item.get("glat")).and_then(Value::as_f64);
+            let glat = item
+                .get("gLat")
+                .or_else(|| item.get("glat"))
+                .and_then(Value::as_f64);
             let glng = item
                 .get("gLng")
                 .or_else(|| item.get("glon"))
@@ -390,7 +392,10 @@ fn extract_detail_alt_and_anchor(detail: &Value) -> DetailAltAndAnchor {
             {
                 first_gcj = Some((a, o));
             } else {
-                let lat = item.get("lat").or_else(|| item.get("latitude")).and_then(Value::as_f64);
+                let lat = item
+                    .get("lat")
+                    .or_else(|| item.get("latitude"))
+                    .and_then(Value::as_f64);
                 let lon = item
                     .get("lon")
                     .or_else(|| item.get("lng"))
@@ -592,8 +597,8 @@ pub(crate) fn solve_recommendation(
         0.35
     };
     let mut stride_relaxed = false;
-    let (pace_min, pace_max) = if let Some((lo, hi, center)) = pick_best_band(&strict_clean)
-        .or_else(|| pick_best_band(&soft_clean))
+    let (pace_min, pace_max) = if let Some((lo, hi, center)) =
+        pick_best_band(&strict_clean).or_else(|| pick_best_band(&soft_clean))
     {
         let mut a = (center - desired_half).max(lo);
         let b = (a + 2.0 * desired_half).min(hi);
@@ -655,7 +660,10 @@ pub(crate) fn solve_recommendation(
     if daily_cap_m > 0 {
         rule_parts.push(format!("日上限 {daily_cap_m} m"));
     }
-    reasons.insert(0, format!("已按学校规则联立求解：{}", rule_parts.join(" · ")));
+    reasons.insert(
+        0,
+        format!("已按学校规则联立求解：{}", rule_parts.join(" · ")),
+    );
 
     reasons.push(format!(
         "配速 {pace_min:.1}~{pace_max:.1} 分/km（平均 {}，主体约 {}），步幅 ≤ {:.2} m 且目标步数自动推导，消除 PACE_OUT_BODY / GAIT_MISMATCH / STRIDE_OUT",
@@ -863,9 +871,9 @@ pub(crate) fn handle_recommend(
         "fence" => rec
             .reasons
             .push("未填写坐标，已自动读取学校官方围栏中心作为起跑锚点（GCJ-02）".into()),
-        "history" => rec
-            .reasons
-            .push("未填写坐标且学校无围栏，已自动从最近一条历史记录反推校区起跑锚点（GCJ-02）".into()),
+        "history" => rec.reasons.push(
+            "未填写坐标且学校无围栏，已自动从最近一条历史记录反推校区起跑锚点（GCJ-02）".into(),
+        ),
         _ => {}
     }
 
@@ -1077,7 +1085,14 @@ mod tests {
             streak_cur: 5,
             history_alt: Some((35, 49)),
         };
-        let rec = solve_recommendation(&pol, Some(2.0), Some((34.22, 117.20)), &hist, MIDNIGHT_MS, TZ_CST);
+        let rec = solve_recommendation(
+            &pol,
+            Some(2.0),
+            Some((34.22, 117.20)),
+            &hist,
+            MIDNIGHT_MS,
+            TZ_CST,
+        );
         // 深夜自动切回安全白天时段，且避开历史最集中的 17 点
         assert_eq!(rec.start_time.when_mode, "at");
         assert!(!rec.start_time.at_time.starts_with("17:"));

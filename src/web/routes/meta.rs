@@ -279,21 +279,19 @@ pub(crate) fn handle_device_get(
     };
     let spec = device_table::resolve_device_spec(cur_model.as_deref());
     let cpu = spec.cpu_model.clone();
-    let hit = cur_model
-        .as_deref()
-        .and_then(|m| {
-            device_table::catalog_lookup(m)
-                .map(|e| json!({"name": e.name, "brand": e.brand, "codename": e.codename}))
-                .or_else(|| {
-                    spec.curated.then(|| {
-                        json!({
-                            "name": spec.marketing_name,
-                            "brand": spec.brand,
-                            "codename": m,
-                        })
+    let hit = cur_model.as_deref().and_then(|m| {
+        device_table::catalog_lookup(m)
+            .map(|e| json!({"name": e.name, "brand": e.brand, "codename": e.codename}))
+            .or_else(|| {
+                spec.curated.then(|| {
+                    json!({
+                        "name": spec.marketing_name,
+                        "brand": spec.brand,
+                        "codename": m,
                     })
                 })
-        });
+            })
+    });
 
     // 体检：检测 ABI 兜底、通用 deviceName 以及多账号撞机风险
     let mut duplicate_accounts = Vec::new();
@@ -317,7 +315,8 @@ pub(crate) fn handle_device_get(
         warnings.push("当前 cpuModel 仍为 arm64-v8a（ABI 兜底），建议一键绑定主流真机".into());
     }
     if generic_name {
-        warnings.push("当前 deviceName 仍为通用占位值「Android Device」，建议绑定具体机型代码".into());
+        warnings
+            .push("当前 deviceName 仍为通用占位值「Android Device」，建议绑定具体机型代码".into());
     }
     if !duplicate_accounts.is_empty() {
         warnings.push(format!(
@@ -554,7 +553,8 @@ pub(crate) fn handle_device_auto(
     let mut assigned_items = Vec::new();
     let mut rebuilt_scopes = Vec::new();
     for (idx, (id, label, sc)) in need_assign.into_iter().enumerate() {
-        let Some(picked) = device_table::pick_auto_model(&sc, salt.wrapping_add(idx as u64), &taken)
+        let Some(picked) =
+            device_table::pick_auto_model(&sc, salt.wrapping_add(idx as u64), &taken)
         else {
             continue;
         };

@@ -1038,7 +1038,7 @@ mod tests {
         );
     }
 
-    /// 绑定新机型必须联动整套硬件头，同时 100% 保持原 device_id 不变（防 10121 锁号）。
+    /// 绑定新机型必须联动整套硬件头，同时 100% 保持原 `device_id` 不变（防 10121 锁号）。
     #[test]
     fn binding_model_couples_full_profile_without_changing_device_id() {
         let t = TestDir::new("client-model-couple");
@@ -1050,7 +1050,10 @@ mod tests {
         // 写入 2025 年发布的 Xiaomi 15（SM8750 / Android 15 / 1200x2670）
         save_account_model_in(t.home(), "u_couple", Some("24129PN74C")).expect("保存机型");
         let after = DeviceProfile::for_account_in(t.home(), "u_couple");
-        assert_eq!(after.device_id, before.device_id, "换机型绝不能改变 device_id");
+        assert_eq!(
+            after.device_id, before.device_id,
+            "换机型绝不能改变 device_id"
+        );
         assert_eq!(after.cpu_model, "SM8750");
         assert_eq!(after.device_name, "24129PN74C");
         assert_eq!(after.os_version, "15");

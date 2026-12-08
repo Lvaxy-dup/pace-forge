@@ -540,10 +540,7 @@ fn respond_local(
     };
     let fatal_count = report.fatal_count();
     let warn_count = report.warn_count();
-    let info_count = report
-        .issues
-        .len()
-        .saturating_sub(fatal_count + warn_count);
+    let info_count = report.issues.len().saturating_sub(fatal_count + warn_count);
     json_ok(
         request,
         json!({
@@ -617,17 +614,6 @@ pub(crate) fn handle_run(
     // 本地没有删除接口，只能去 App 里手动删。调用方给了 `expectUid` 就核对，
     // 对不上直接拒。**注意这个校验必须落在 `handle_run` 里**——上一版误加到了
     // `handle_batch`，那条入口根本没人走，等于没加。
-    if let Some(want) = f.expect_uid() {
-        let now = { lock_state(&state).current.clone() };
-        let now_str = now.clone().unwrap_or_else(|| "（未登录）".into());
-        if now.as_deref() != Some(want) {
-            return json_err(
-                request,
-                &format!("当前登录的是 {now_str}，不是 expectUid 指定的 {want}，已拒绝提交"),
-            );
-        }
-    }
-
     if distance_km <= 0.0 || distance_km > 42.0 {
         return json_err(request, "距离需在 0~42 公里之间");
     }
@@ -637,15 +623,12 @@ pub(crate) fn handle_run(
 
     // 先克隆 client 再放锁——后面 fetch_fences 是网络请求，持着 Mutex
     // 做 IO 会让 /api/accounts 之类的请求全部排队，页面看起来像服务死了。
-    let client = {
+    let (account_id, client) = {
         let st = lock_state(&state);
-        if !st.logged_in() {
-            return json_err(request, "请先登录");
+        match st.submission_context(f.expect_uid()) {
+            Ok(context) => context,
+            Err(e) => return json_err_kind(request, &e),
         }
-        let Some(c) = st.client() else {
-            return json_err(request, "当前账号没有可用会话，请重新登录");
-        };
-        c.clone()
     };
 
     // 中心点：请求里没给就用围栏反推。
@@ -718,15 +701,14 @@ pub(crate) fn handle_run(
             // 恒成立，客户端这边等于完全不拦；连续点几下全发给服务端，
             // 每次都要等它回 10603 才知道太频繁。
             if o.submitted {
-                {
-                    let mut st = lock_state(&state);
-                    if let Some(id) = st.current.clone() {
-                        let now = crate::crypto::envelope::now_ms();
-                        if let Some(a) = st.book.get_mut(&id) {
-                            a.last_submit_ms = now;
-                        }
-                        st.persist();
-                    }
+                let saved = lock_state(&state).mark_submitted(
+                    &crate::api::session::data_dir(),
+                    &account_id,
+                    crate::crypto::envelope::now_ms(),
+                );
+                if let Err(e) = saved {
+                    logs.borrow_mut()
+                        .push(format!("记录已提交，但本地提交时间保存失败：{e}"));
                 }
             }
             json_ok(
