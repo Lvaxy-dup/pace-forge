@@ -318,6 +318,36 @@ export interface AiSportItem {
   name: string;
 }
 
+export interface DeviceFingerprint {
+  deviceName: string;
+  cpuModel: string;
+  osVersion: string;
+  physicPixel: string;
+  logicPixel: string;
+  deviceIdMasked: string;
+  appVersion: string;
+  appInstallTime: number;
+  appUpdateTime: number;
+  releaseYear: number;
+  curated: boolean;
+  brand: string;
+  marketingName: string;
+  abiFallback: boolean;
+}
+
+export interface CuratedDeviceItem {
+  model: string;
+  brand: string;
+  name: string;
+  platform: string;
+  soc: string;
+  socName: string;
+  osVersion: string;
+  physicPixel: string;
+  logicPixel: string;
+  releaseYear: number;
+}
+
 export interface DeviceResponse {
   scope: string;
   model: string | null;
@@ -325,10 +355,48 @@ export interface DeviceResponse {
   abiFallback: boolean;
   catalogHit: { name: string; brand: string; codename: string } | null;
   devices: number;
-  results: { model: string; name: string; brand: string; codename: string }[];
+  fingerprint?: DeviceFingerprint;
+  health?: {
+    abiFallback: boolean;
+    genericName: boolean;
+    duplicateAccounts: string[];
+    warnings: string[];
+  };
+  accountCount?: number;
+  unboundCount?: number;
+  curated?: CuratedDeviceItem[];
+  results: {
+    model: string;
+    name: string;
+    brand: string;
+    codename: string;
+    hasSoc?: boolean;
+    soc?: string | null;
+  }[];
   brands?: { name: string; count: number }[];
   platforms?: { code: string; soc: string; name: string; vendor: string }[];
   suggested?: { model: string; name: string; brand: string }[];
+}
+
+export interface DeviceAutoResponse {
+  model?: string;
+  name?: string;
+  brand?: string;
+  cpuModel?: string;
+  fingerprint?: DeviceFingerprint;
+  total?: number;
+  assigned?: number;
+  skipped?: number;
+  items?: {
+    id: string;
+    label: string;
+    model: string;
+    brand: string;
+    name: string;
+    cpuModel: string;
+    osVersion: string;
+  }[];
+  note: string;
 }
 
 export interface StartTimePreview {

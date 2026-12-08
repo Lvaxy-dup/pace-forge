@@ -1159,8 +1159,10 @@ pub fn route_through_in_order(
     let mut guard = 0;
     // 总长一旦超过目标的 3 倍就停，防止补里程循环失控
     let hard_cap = want_m * 3.0 + 1000.0;
-    // 补到「目标 - 容差」就收工。服务端只看点位顺序和最低里程，差 300 m 照收。
-    let stop_at = (want_m - super::geo::length_tolerance(want_m)).max(want_m * 0.7);
+    // 补到「目标 + 4% 余量（40~120m）」才收工：后续倒圆角与 5 秒等时间采样的
+    // 弦长缩短通常会扣掉 2%~4%。以前往目标下方扣 300m 容差，导致 2.0km 记分跑
+    // 被截成 1.7~1.92km，直接触发服务端「最少要跑 2.00 公里」未达标。
+    let stop_at = want_m + (want_m * 0.04).clamp(40.0, 120.0);
     let lap_pts = points.clone();
     let lap_len = path_len(&lap_pts);
     if lap_len >= 20.0 {
@@ -1259,6 +1261,7 @@ pub fn pin_checkpoints_in_order(
     let mut out = path.to_vec();
     let mut from = 0usize;
     let mut dists = Vec::with_capacity(must.len());
+    let mut pinned: Vec<(usize, (f64, f64))> = Vec::with_capacity(must.len());
     for &m in must {
         // 找**顶点**里离它最近的那个（只找 `from` 之后的，保证次序单调）。
         //
@@ -1270,22 +1273,51 @@ pub fn pin_checkpoints_in_order(
         // 现在改成「把最近的顶点挪到点位上，邻域按 1/(k+1) 跟着挪」：
         // 路径照样精确经过点位，但没有重复顶点，位移摊在 5 个点上就是
         // 一段平缓的弯。
-        let start = from.min(out.len().saturating_sub(1));
-        let mut bi = start;
-        let mut bd = f64::MAX;
-        for (i, p) in out.iter().enumerate().skip(start) {
-            let d = crate::track::geo::distance(*p, m);
-            if d < bd {
-                bd = d;
-                bi = i;
+        let (bi, bd) = if from >= out.len() {
+            let last_d = out
+                .last()
+                .map_or(0.0, |p| crate::track::geo::distance(*p, m));
+            out.push(m);
+            (out.len() - 1, last_d)
+        } else {
+            // 首次经过优先：多圈路线每个打卡点每圈都会经过，全局最近可能因摆动落到
+            // 最后一圈末尾，导致后续点位在末尾找不到邻近点，硬拉出 200m+ 直线尖刺并
+            // 把里程撑大 20%+（进而触发 STRIDE_OUT 与顺序错乱）。
+            // 一旦进入首过命中圈（≤20m）并在离开（>28m）前收拢局部最小值，立即停止。
+            const FIRST_PASS_ENTER_M: f64 = 20.0;
+            const FIRST_PASS_EXIT_M: f64 = 28.0;
+            let mut bi = from;
+            let mut bd = f64::MAX;
+            let mut entered = false;
+            for (i, p) in out.iter().enumerate().skip(from) {
+                let d = crate::track::geo::distance(*p, m);
+                if d < bd {
+                    bd = d;
+                    bi = i;
+                }
+                if d <= FIRST_PASS_ENTER_M {
+                    entered = true;
+                } else if entered && d > FIRST_PASS_EXIT_M {
+                    break;
+                }
             }
-        }
-        if bd > 1e-3 {
-            crate::track::geo::nudge_to(&mut out, bi, m, 2);
-        }
+            if bd > 1e-3 {
+                crate::track::geo::nudge_to(&mut out, bi, m, 2);
+            }
+            (bi, bd)
+        };
+        pinned.push((bi, m));
         // 下一段从刚钉进去的点开始找：这样后面的点只可能钉得更晚
         from = bi.saturating_add(1);
         dists.push(bd);
+    }
+    // 复钉：后一个打卡点的 `nudge_to(..., spread=2)` 会把相邻 2 个顶点按
+    // 1/2、1/3 拽走；若后续打卡点离原路径 60~75m 且恰好紧挨前一个点，
+    // 会把前一个刚钉好的点硬生生拽偏 20~25m（触发后续 snap 跳过与 CP_MISS）。
+    for &(bi, m) in &pinned {
+        if let Some(slot) = out.get_mut(bi) {
+            *slot = m;
+        }
     }
     (out, dists)
 }
@@ -1841,6 +1873,78 @@ mod tests {
         assert!(hit, "打卡点应该被吸附到路径上");
     }
 
+    /// 后一个打卡点离原折线很远（如 68~75m）且相邻下标紧挨前一个点时，
+    /// `nudge_to` 的邻域平滑绝不能把前一个已钉好的点拽偏（复现新校区 P3 偏 22.7m 的 CP_MISS）。
+    #[test]
+    fn pin_checkpoints_in_order_preserves_earlier_pins_under_large_nudge() {
+        let mlat = m_per_deg_lat(34.17);
+        let mlng = m_per_deg_lng(34.17);
+        let path: Vec<(f64, f64)> = (0..=20)
+            .map(|i| (34.17, 117.12 + f64::from(i) * 5.0 / mlng))
+            .collect();
+        let p3 = (34.17, 117.12 + 50.0 / mlng);
+        let p4 = (34.17 + 75.0 / mlat, 117.12 + 55.0 / mlng);
+        let p5 = (34.17 + 68.0 / mlat, 117.12 + 60.0 / mlng);
+        let (out, _) = pin_checkpoints_in_order(&path, &[p3, p4, p5]);
+        for (idx, cp) in [p3, p4, p5].iter().enumerate() {
+            let best = out
+                .iter()
+                .map(|p| distance(*p, *cp))
+                .fold(f64::MAX, f64::min);
+            assert!(
+                best < 0.01,
+                "第 {} 个打卡点被后续 nudge 拽偏了 {best:.2}m",
+                idx + 1
+            );
+        }
+    }
+
+    /// 多圈轨迹中第二圈的某点离 P2 更近时，`pin_checkpoints_in_order` 必须锁在第一圈的
+    /// 首次经过上，不能跳到第二圈末尾导致 P3/P4 在末尾拉出几百米直线并撑爆里程。
+    #[test]
+    fn pin_checkpoints_in_order_locks_onto_first_lap_not_last_lap() {
+        let mlat = m_per_deg_lat(34.17);
+        let mlng = m_per_deg_lng(34.17);
+        let p1 = (34.17, 117.12);
+        let p2 = (34.17, 117.12 + 200.0 / mlng);
+        let p3 = (34.17 + 200.0 / mlat, 117.12 + 200.0 / mlng);
+        let p4 = (34.17 + 200.0 / mlat, 117.12);
+
+        // 第一圈经过 P1→P2(偏 5m)→P3→P4→P1，第二圈只走到 P2(偏 0.5m) 就收尾
+        let mut path = Vec::new();
+        let seg = |a: (f64, f64), b: (f64, f64), steps: usize| -> Vec<(f64, f64)> {
+            (0..steps)
+                .map(|i| {
+                    let t = i as f64 / steps as f64;
+                    (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
+                })
+                .collect()
+        };
+        let p2_lap1 = (p2.0 + 5.0 / mlat, p2.1);
+        let p2_lap2 = (p2.0 + 0.5 / mlat, p2.1);
+        path.extend(seg(p1, p2_lap1, 40));
+        path.extend(seg(p2_lap1, p3, 40));
+        path.extend(seg(p3, p4, 40));
+        path.extend(seg(p4, p1, 40));
+        path.extend(seg(p1, p2_lap2, 40));
+        path.push(p2_lap2);
+
+        let before_len = path_len(&path);
+        let (out, dists) = pin_checkpoints_in_order(&path, &[p1, p2, p3, p4]);
+        let after_len = path_len(&out);
+        for (i, d) in dists.iter().enumerate() {
+            assert!(
+                *d < 10.0,
+                "点位 #{} 回钉距离 {d:.1}m 过大（可能跳到了第二圈末尾）",
+                i + 1
+            );
+        }
+        assert!(
+            (after_len - before_len).abs() < 30.0,
+            "回钉不应把里程从 {before_len:.0}m 拉成 {after_len:.0}m"
+        );
+    }
+
     // ---- merged from former `mod order_debug_tests` ----
 
     /// 真实校区尺度下，按序串点不该产出公里级以外的长度。
@@ -1866,6 +1970,11 @@ mod tests {
         ];
         let r = route_through_in_order(&fence, 2000.0, &must, 42).unwrap();
         println!("长度 {:.0}m 点数 {}", r.length_m, r.points.len());
+        assert!(
+            r.length_m >= 2000.0,
+            "长度 {:.0}m 低于目标 2000m，记分跑会被判里程不达标",
+            r.length_m
+        );
         assert!(
             r.length_m < 8000.0,
             "长度 {:.0}m 明显异常（应为 2000m 量级）",

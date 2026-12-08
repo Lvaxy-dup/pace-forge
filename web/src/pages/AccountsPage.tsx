@@ -15,6 +15,7 @@ import {
   RefreshCw,
   Search,
   Trash2,
+  Wand2,
 } from 'lucide-react';
 import { api } from '@/api/client';
 import type { AccountItem, BatchResponse } from '@/api/types';
@@ -33,12 +34,14 @@ export function AccountsPage() {
   const [keyword, setKeyword] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [loginAllBusy, setLoginAllBusy] = useState(false);
+  const [autoDevBusy, setAutoDevBusy] = useState(false);
 
   // Add account modal
   const [addOpen, setAddOpen] = useState(false);
   const [newUser, setNewUser] = useState('');
   const [newPass, setNewPass] = useState('');
   const [addBusy, setAddBusy] = useState(false);
+  const [addError, setAddError] = useState<string | null>(null);
 
   // Delete confirmation modal
   const [delTarget, setDelTarget] = useState<{ acc: AccountItem; forceWarning?: string } | null>(
@@ -112,15 +115,19 @@ export function AccountsPage() {
       return;
     }
     setAddBusy(true);
+    setAddError(null);
     try {
       const res = await api.addAccount(newUser.trim(), newPass);
       setNewUser('');
       setNewPass('');
+      setAddError(null);
       setAddOpen(false);
       await refreshAll();
       toast.push(`已添加并登录：${res.name || res.uid}`, 'success');
     } catch (err) {
-      toast.push(err instanceof Error ? err.message : '添加失败', 'error');
+      const msg = err instanceof Error ? err.message : '添加失败';
+      setAddError(msg);
+      toast.push(msg, 'error');
     } finally {
       setAddBusy(false);
     }
@@ -198,6 +205,19 @@ export function AccountsPage() {
     }
   };
 
+  const handleAutoDevicesAll = async () => {
+    setAutoDevBusy(true);
+    try {
+      const res = await api.autoDevice({ all: true, onlyUnbound: true });
+      await refreshAll();
+      toast.push(res.note || '已为未绑定账号分配真实机型', 'success');
+    } catch (err) {
+      toast.push(err instanceof Error ? err.message : '批量配机失败', 'error');
+    } finally {
+      setAutoDevBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-5">
       {/* Header */}
@@ -209,6 +229,10 @@ export function AccountsPage() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <Button variant="outline" size="sm" onClick={() => void handleAutoDevicesAll()} loading={autoDevBusy}>
+            <Wand2 className="size-3.5 text-[var(--brand)]" />
+            一键防撞机配真机
+          </Button>
           <Button variant="outline" size="sm" onClick={() => navigate('/settings?tab=backup')}>
             <Archive className="size-3.5" />
             备份迁移
@@ -471,11 +495,19 @@ export function AccountsPage() {
       {/* Add Account Modal */}
       <Modal
         open={addOpen}
-        onClose={() => setAddOpen(false)}
+        onClose={() => {
+          setAddOpen(false);
+          setAddError(null);
+        }}
         title="添加账号"
         description="登录时自动本地求解极验滑块，并为该手机号分配独立设备指纹。"
       >
         <form onSubmit={(e) => void handleAdd(e)} className="space-y-3.5">
+          {addError && (
+            <div className="rounded-xl border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3 py-2 text-xs leading-relaxed whitespace-pre-wrap text-[var(--danger-text)]">
+              {addError}
+            </div>
+          )}
           <div>
             <label className="mb-1 block text-xs font-medium text-[var(--muted)]">手机号</label>
             <input

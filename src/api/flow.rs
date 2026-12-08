@@ -589,6 +589,35 @@ fn stadium_cp_fits(pts: &[(f64, f64)], cps: &[Checkpoint], log: &mut Log) -> boo
     true
 }
 
+/// 检查路网轨迹是否按次序贴近所有打卡点；任一点位超过 `max_dist_m` 返回 `(序号从1起, 最近距离)`。
+fn road_misses_checkpoint(
+    points: &[(f64, f64)],
+    cps: &[(f64, f64)],
+    max_dist_m: f64,
+) -> Option<(usize, f64)> {
+    if points.is_empty() || cps.is_empty() {
+        return None;
+    }
+    let mut from = 0usize;
+    for (ci, &cp) in cps.iter().enumerate() {
+        let start = from.min(points.len().saturating_sub(1));
+        let mut bi = start;
+        let mut bd = f64::MAX;
+        for (i, p) in points.iter().enumerate().skip(start) {
+            let d = crate::track::geo::distance(*p, cp);
+            if d < bd {
+                bd = d;
+                bi = i;
+            }
+        }
+        if bd > max_dist_m {
+            return Some((ci + 1, bd));
+        }
+        from = bi.saturating_add(1);
+    }
+    None
+}
+
 /// 尝试沿 OSM 真实道路规划。任何一步失败都返回 None（静默降级）。
 fn try_route_on_roads(
     fence: &[(f64, f64)],
@@ -596,6 +625,7 @@ fn try_route_on_roads(
     want_m: f64,
     seed: u64,
     log: &mut dyn FnMut(&str),
+    end_is_fixed: bool,
 ) -> Option<crate::track::fence_route::FenceRoute> {
     use crate::track::roadnet;
     let bbox = roadnet::bbox_of(fence, 80.0);
@@ -635,6 +665,17 @@ fn try_route_on_roads(
                 log(&format!(
                     "[roads] 路网仅 {total:.0}m，拼接出 {max_gap:.0}m 的跳变，\
                      改用几何规划"
+                ));
+                return None;
+            }
+            let cps = if end_is_fixed {
+                &must[..must.len().saturating_sub(1)]
+            } else {
+                must
+            };
+            if let Some((idx, dist)) = road_misses_checkpoint(&r.points, cps, 35.0) {
+                log(&format!(
+                    "[roads] 路网未覆盖打卡点 #{idx}（按序最近 {dist:.0}m > 35m），改用几何规划"
                 ));
                 return None;
             }
@@ -698,14 +739,10 @@ fn try_route_on_tiles(
     let graph = tileroad::build_graph(&clipped, 25.0);
     let _ = start;
     let _ = seed;
-    // 把 must 里的点投影到最近的道路节点。
-    //
-    // `route_through` 只沿道路节点走，25m 内没有节点时会直接忽略那个点；
-    // 用户选的终点常落在草坪/楼前，于是「路网跑完停在边界、收尾拉一条
-    // 632m 直线」——既不在路上又容易被判跳变。这里先吸附，直线段就只剩
-    // 节点到终点的几十米。打卡点不吸（它们本来就在路上，且被 30m 校验守着）。
+    // 只在用户显式指定终点时才把末点投影到最近道路节点；
+    // 未指定终点时 `snapped.last()` 是最后一个打卡点，绝不能被挪离点位。
     let mut snapped: Vec<(f64, f64)> = must.to_vec();
-    if let Some(last) = snapped.last_mut() {
+    if end_is_fixed && let Some(last) = snapped.last_mut() {
         let mut best = (f64::MAX, (0.0, 0.0));
         for n in &graph.nodes {
             let d = crate::track::geo::distance(*n, *last);
@@ -716,8 +753,8 @@ fn try_route_on_tiles(
         if best.0 <= 120.0 {
             *last = best.1;
             log(&format!(
-                "[tiles] 终点投影到最近道路节点，直线段从 {:.0}m 缩到 {:.0}m",
-                best.0, best.0
+                "[tiles] 终点投影到最近道路节点（偏移 {:.0}m）",
+                best.0
             ));
         }
     }
@@ -738,12 +775,26 @@ fn try_route_on_tiles(
             }
             // 只在「明显短于目标」时判为图不连通。
             //
-            // 原来用 abs() 判双向 25%，结果闭环绕行把一圈拉到 2767m（超出
-            // 38%）也被拦掉，整条瓦片路网被丢弃、退回几何规划——用户看到
-            // 的「乱跑」就是几何规划那条路。长一点由内部截断处理，不该拒绝。
-            if length_m < want_m * 0.6 {
+            // 原来放宽到 0.6，会放过 1.3~1.8km 的残缺路网轨迹，记分跑提交后直接
+            // 触发「最少要跑 2.00 公里」未达标。无固定终点时至少要达到 96%，有固定
+            // 终点时允许 85%（否则交给按序串点绕圈补足）。
+            let min_ratio = if end_is_fixed { 0.85 } else { 0.96 };
+            if length_m < want_m * min_ratio {
                 log(&format!(
-                    "[tiles] 图上只走出 {length_m:.0}m（目标 {want_m:.0}m），图不连通，改用几何规划"
+                    "[tiles] 图上只走出 {length_m:.0}m（目标 {want_m:.0}m），路网里程不足，改用几何规划"
+                ));
+                return None;
+            }
+            // 瓦片路网稀疏时（如新校区仅 1.9km），提取出的道路可能根本没经过某个打卡点
+            // （实测离 P4 75m、离 P5 67m）；硬接下去会在下游回钉时扯出几十米尖刺甚至拽偏相邻点。
+            let cps = if end_is_fixed {
+                &must[..must.len().saturating_sub(1)]
+            } else {
+                must
+            };
+            if let Some((idx, dist)) = road_misses_checkpoint(&points, cps, 35.0) {
+                log(&format!(
+                    "[tiles] 瓦片道路未覆盖打卡点 #{idx}（按序最近 {dist:.0}m > 35m），改用几何规划"
                 ));
                 return None;
             }
@@ -1481,8 +1532,18 @@ fn plan_stage(
 
         // 路网来源两级：OSM 优先（有真实道路等级和拓扑），拿不到再试高德
         // 瓦片。两级都失败才退回几何规划。
+        // 沿路/沿边界规划预留 3.5%（35~100m）余量，抵消后续圆角与 5 秒等时间采样
+        // 的弦长缩短，确保最终上报里程不低于目标。
+        let road_want_m = p.distance_m + (p.distance_m * 0.035).clamp(35.0, 100.0);
         let on_roads = if p.prefer_roads {
-            match try_route_on_roads(&fence_ring, &route_must, p.distance_m, seed, &mut *log) {
+            match try_route_on_roads(
+                &fence_ring,
+                &route_must,
+                road_want_m,
+                seed,
+                &mut *log,
+                p.end.is_some(),
+            ) {
                 Some(r) => Some(r),
                 None => try_route_on_tiles(
                     &fence_ring,
@@ -1521,7 +1582,7 @@ fn plan_stage(
                     log(&format!("[track] 按序串点失败（{e}），退回沿边界绕圈"));
                     crate::track::fence_route::route_along_fence(
                         &fence_ring,
-                        p.distance_m,
+                        road_want_m,
                         25.0,
                         &must,
                     )?
@@ -1529,7 +1590,7 @@ fn plan_stage(
             }
         } else {
             log("[track] 没有打卡点，沿围栏内缩 25m 跑");
-            crate::track::fence_route::route_along_fence(&fence_ring, p.distance_m, 25.0, &must)?
+            crate::track::fence_route::route_along_fence(&fence_ring, road_want_m, 25.0, &must)?
         };
         // 沿边界是贴着围墙的稀疏折线，拐角磨圆 + 轻微摆动，别像尺子画的。
         //
@@ -2034,9 +2095,14 @@ struct SampleStage {
 ///
 /// 用来在提交前确认数据没问题——大部分坑在这一步就能发现。
 /// ⑦ 自检：把报文反解的视图交给 preflight，拦在本地。
+#[expect(
+    clippy::too_many_arguments,
+    reason = "自检入口需要汇集报文视图、策略、打卡点与目标参数"
+)]
 fn inspect_probe(
     view: &super::submit::VerifyView,
     pol: &PolicyInfo,
+    p: &RunParams,
     cp_tuples: &[(f64, f64, String)],
     sim_params: &SimParams,
     sample_interval_sec: f64,
@@ -2058,7 +2124,46 @@ fn inspect_probe(
         step_range: pol.step_range,
         expected_interval_sec: Some(sample_interval_sec),
     };
-    let report = inspect_at(&check, Some(server_now));
+    let mut report = inspect_at(&check, Some(server_now));
+
+    // 硬闸：记分跑实测里程/时长绝不能低于学校下发的最低门槛，
+    // 否则服务端必判「未达标」（白跑一次，还会累计无效记录）。
+    let is_scoring = p.run_mode == 1 && !p.free_run;
+    if is_scoring {
+        if pol.min_distance > 0 && (view.total_distance_m.round() as i64) < pol.min_distance {
+            let short = (pol.min_distance as f64 - view.total_distance_m).max(0.0);
+            report.push_fatal(
+                "DIST_BELOW_MIN",
+                format!(
+                    "实测里程 {:.0}m 低于学校记分跑最低要求 {}m（差 {:.0}m），提交必然判未达标。请调大基准距离或更换路线/起终点。",
+                    view.total_distance_m, pol.min_distance, short
+                ),
+            );
+        }
+        if pol.min_run_time > 0 && view.total_time_sec < pol.min_run_time {
+            report.push_fatal(
+                "TIME_BELOW_MIN",
+                format!(
+                    "跑步时长 {}s 低于学校记分跑最低要求 {}s（{} 分钟），提交必然判未达标。请适当拉长时长或放慢目标配速。",
+                    view.total_time_sec,
+                    pol.min_run_time,
+                    pol.min_run_time / 60
+                ),
+            );
+        }
+    }
+    if p.distance_m > 0.0 && view.total_distance_m < p.distance_m * 0.95 {
+        report.push_warn(
+            "DIST_SHORT_TARGET",
+            format!(
+                "实测里程 {:.0}m 比设定目标 {:.0}m 偏短 {:.1}%，建议检查起终点或手绘轨迹长度。",
+                view.total_distance_m,
+                p.distance_m,
+                (1.0 - view.total_distance_m / p.distance_m) * 100.0
+            ),
+        );
+    }
+
     if report.blocked() {
         for line in report.lines() {
             log(&format!("  {line}"));
@@ -2560,6 +2665,7 @@ pub fn dry_run(client: &Client, p: &RunParams, log: &mut Log) -> Result<RunOutco
     let report = inspect_probe(
         &view,
         &pol,
+        p,
         &cp_tuples,
         &sp,
         p.sample_interval_sec,

@@ -222,41 +222,128 @@ pub(crate) fn handle_egress_put(
     )
 }
 
-/// 当前账号的机型配置（`?q=` 有值时顺带搜官方目录）。
+fn mask_device_id(id: &str) -> String {
+    if id.len() <= 10 {
+        return id.to_string();
+    }
+    format!("{}••••••{}", &id[..6], &id[id.len() - 4..])
+}
+
+fn fingerprint_json(scope: &str, model: Option<&str>) -> Value {
+    let spec = crate::api::device_table::resolve_device_spec(model);
+    let profile = if scope.is_empty() {
+        crate::api::client::DeviceProfile::default()
+    } else {
+        crate::api::client::DeviceProfile::for_account(scope)
+    };
+    json!({
+        "deviceName": profile.device_name,
+        "cpuModel": profile.cpu_model,
+        "osVersion": profile.os_version,
+        "physicPixel": profile.physic_pixel,
+        "logicPixel": profile.logic_pixel,
+        "deviceIdMasked": mask_device_id(&profile.device_id),
+        "appVersion": profile.app_version,
+        "appInstallTime": profile.app_install_time,
+        "appUpdateTime": profile.app_update_time,
+        "releaseYear": spec.release_year,
+        "curated": spec.curated,
+        "brand": spec.brand,
+        "marketingName": spec.marketing_name,
+        "abiFallback": spec.abi_fallback,
+    })
+}
+
+/// 当前账号的机型配置（`?q=` 有值时顺带搜官方目录，附带实时请求头指纹预览与撞机检测）。
 pub(crate) fn handle_device_get(
     request: tiny_http::Request,
     state: Shared,
     query: &str,
 ) -> Result<(), Error> {
     use crate::api::{client, device_table};
-    let (scope, cur_model) = {
+    let (scope, cur_id, cur_model, all_accounts) = {
         let st = lock_state(&state);
+        let all: Vec<(String, String, String)> = st
+            .book
+            .accounts
+            .iter()
+            .map(|a| (a.id.clone(), a.label(), device_scope(&a.id)))
+            .collect();
         match st.current_account() {
-            Some(a) => (
-                device_scope(&a.id),
-                client::account_model(&device_scope(&a.id)),
-            ),
-            None => (String::new(), None),
+            Some(a) => {
+                let sc = device_scope(&a.id);
+                (sc.clone(), a.id.clone(), client::account_model(&sc), all)
+            }
+            None => (String::new(), String::new(), None, all),
         }
     };
-    let cpu = client::resolve_cpu_model(cur_model.as_deref());
+    let spec = device_table::resolve_device_spec(cur_model.as_deref());
+    let cpu = spec.cpu_model.clone();
     let hit = cur_model
         .as_deref()
-        .and_then(device_table::catalog_lookup)
-        .map(|e| {
-            json!({
-                "name": e.name, "brand": e.brand, "codename": e.codename
-            })
+        .and_then(|m| {
+            device_table::catalog_lookup(m)
+                .map(|e| json!({"name": e.name, "brand": e.brand, "codename": e.codename}))
+                .or_else(|| {
+                    spec.curated.then(|| {
+                        json!({
+                            "name": spec.marketing_name,
+                            "brand": spec.brand,
+                            "codename": m,
+                        })
+                    })
+                })
         });
+
+    // 体检：检测 ABI 兜底、通用 deviceName 以及多账号撞机风险
+    let mut duplicate_accounts = Vec::new();
+    let mut unbound_count = 0usize;
+    for (id, label, sc) in &all_accounts {
+        let m = client::account_model(sc);
+        let s = device_table::resolve_device_spec(m.as_deref());
+        if s.abi_fallback {
+            unbound_count += 1;
+        }
+        if id != &cur_id
+            && let (Some(a), Some(b)) = (cur_model.as_deref(), m.as_deref())
+            && a.eq_ignore_ascii_case(b)
+        {
+            duplicate_accounts.push(label.clone());
+        }
+    }
+    let generic_name = spec.device_name == "Android Device";
+    let mut warnings = Vec::new();
+    if spec.abi_fallback {
+        warnings.push("当前 cpuModel 仍为 arm64-v8a（ABI 兜底），建议一键绑定主流真机".into());
+    }
+    if generic_name {
+        warnings.push("当前 deviceName 仍为通用占位值「Android Device」，建议绑定具体机型代码".into());
+    }
+    if !duplicate_accounts.is_empty() {
+        warnings.push(format!(
+            "当前机型与以下账号撞机：{}（建议各账号使用不同真机）",
+            duplicate_accounts.join("、")
+        ));
+    }
+
     let mut out = json!({
         "scope": scope,
         "model": cur_model,
         "cpuModel": cpu,
-        "abiFallback": cpu == device_table::ABI_FALLBACK,
+        "abiFallback": spec.abi_fallback,
         "catalogHit": hit,
         "devices": device_table::catalog().len(),
+        "fingerprint": fingerprint_json(&scope, cur_model.as_deref()),
+        "health": {
+            "abiFallback": spec.abi_fallback,
+            "genericName": generic_name,
+            "duplicateAccounts": duplicate_accounts,
+            "warnings": warnings,
+        },
+        "accountCount": all_accounts.len(),
+        "unboundCount": unbound_count,
     });
-    // 三种查询：?brand= 取该品牌机型；?q= 关键词搜；都没有就列品牌 + 平台。
+    // 三种查询：?brand= 取该品牌机型；?q= 关键词搜；都没有就列品牌 + 平台 + 内置主流预设。
     let q = query_param(query, "q").unwrap_or_default();
     let brand = query_param(query, "brand").unwrap_or_default();
     let list = if !brand.trim().is_empty() {
@@ -264,12 +351,20 @@ pub(crate) fn handle_device_get(
     } else if q.trim().is_empty() {
         Vec::new()
     } else {
-        device_table::search_catalog(&q, 12)
+        device_table::search_catalog(&q, 16)
     };
     let found: Vec<Value> = list
         .into_iter()
         .map(|(code, e)| {
-            json!({"model": code, "name": e.name, "brand": e.brand, "codename": e.codename})
+            let soc = device_table::soc_for_model(&code);
+            json!({
+                "model": code,
+                "name": e.name,
+                "brand": e.brand,
+                "codename": e.codename,
+                "hasSoc": soc.is_some(),
+                "soc": soc,
+            })
         })
         .collect();
     out["results"] = json!(found);
@@ -284,8 +379,26 @@ pub(crate) fn handle_device_get(
                 json!({"code": code, "soc": soc, "name": name, "vendor": vendor})
             })
             .collect();
+        let curated: Vec<Value> = device_table::curated_models()
+            .into_iter()
+            .map(|m| {
+                json!({
+                    "model": m.model,
+                    "brand": m.brand,
+                    "name": m.name,
+                    "platform": m.platform,
+                    "soc": m.soc,
+                    "socName": m.soc_name,
+                    "osVersion": m.os_version,
+                    "physicPixel": m.physic_pixel,
+                    "logicPixel": m.logic_pixel,
+                    "releaseYear": m.release_year,
+                })
+            })
+            .collect();
         out["brands"] = json!(brands);
         out["platforms"] = json!(platforms);
+        out["curated"] = json!(curated);
         out["suggested"] = json!(
             device_table::suggested(9)
                 .into_iter()
@@ -326,12 +439,12 @@ pub(crate) fn handle_device_put(
     if let Err(e) = client::save_account_model(&scope, model) {
         return json_err_kind(request, &e);
     }
-    // 重建当前 client，让新的 cpuModel 立刻生效（下一次请求就是新机型）
+    // 重建当前 client，让新的整套设备指纹立刻生效（不动 device_id）
     {
         let mut st = lock_state(&state);
         st.rebuild_client(&scope);
     }
-    let cpu = client::resolve_cpu_model(model);
+    let spec = crate::api::device_table::resolve_device_spec(model);
     let hit = model
         .and_then(crate::api::device_table::catalog_lookup)
         .map(|e| json!({"name": e.name, "brand": e.brand, "codename": e.codename}));
@@ -339,10 +452,147 @@ pub(crate) fn handle_device_put(
         request,
         json!({
             "model": model,
-            "cpuModel": cpu,
-            "abiFallback": cpu == crate::api::device_table::ABI_FALLBACK,
+            "cpuModel": spec.cpu_model,
+            "abiFallback": spec.abi_fallback,
             "catalogHit": hit,
-            "note": "只改 cpuModel，不改 device_id；已生效到下一次请求"
+            "fingerprint": fingerprint_json(&scope, model),
+            "note": "整套设备指纹已更新并立即生效，原 device_id 保持不变（不触发 10121）"
+        }),
+    )
+}
+
+/// 一键智能匹配真实主流机型：`POST /api/device/auto`。
+///
+/// - `all = false`（默认）：为当前账号随机挑选一台主流国行真机，避开其他账号已用机型及当前旧机型；
+/// - `all = true`：批量为多个账号分配互不重复的真机（`onlyUnbound = true` 仅补齐未绑定账号）。
+pub(crate) fn handle_device_auto(
+    request: tiny_http::Request,
+    state: Shared,
+    body: &Value,
+) -> Result<(), Error> {
+    use crate::api::{client, device_table};
+
+    let all_mode = body.get("all").and_then(Value::as_bool).unwrap_or(false);
+    let only_unbound = body
+        .get("onlyUnbound")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let salt = crate::number::i64_to_u64(crate::crypto::envelope::now_ms()).unwrap_or(1);
+
+    if !all_mode {
+        let (scope, exclude) = {
+            let st = lock_state(&state);
+            let Some(cur) = st.current_account() else {
+                return json_err(request, "请先登录再自动匹配机型");
+            };
+            let cur_sc = device_scope(&cur.id);
+            let mut ex = Vec::new();
+            for a in &st.book.accounts {
+                let sc = device_scope(&a.id);
+                if let Some(m) = client::account_model(&sc) {
+                    ex.push(m);
+                }
+            }
+            (cur_sc, ex)
+        };
+        let Some(picked) = device_table::pick_auto_model(&scope, salt, &exclude) else {
+            return json_err(request, "内置主流机型库为空，无法自动匹配");
+        };
+        if let Err(e) = client::save_account_model(&scope, Some(&picked)) {
+            return json_err_kind(request, &e);
+        }
+        {
+            let mut st = lock_state(&state);
+            st.rebuild_client(&scope);
+        }
+        let spec = device_table::resolve_device_spec(Some(&picked));
+        return json_ok(
+            request,
+            json!({
+                "model": picked,
+                "name": spec.marketing_name,
+                "brand": spec.brand,
+                "cpuModel": spec.cpu_model,
+                "fingerprint": fingerprint_json(&scope, Some(&picked)),
+                "note": format!(
+                    "已自动匹配真机：{} {}（{} / Android {} / {}），device_id 未变",
+                    spec.brand, spec.marketing_name, spec.cpu_model, spec.os_version, spec.physic_pixel
+                ),
+            }),
+        );
+    }
+
+    // 多账号批量防撞机分配
+    let targets: Vec<(String, String, String)> = {
+        let st = lock_state(&state);
+        st.book
+            .accounts
+            .iter()
+            .map(|a| (a.id.clone(), a.label(), device_scope(&a.id)))
+            .collect()
+    };
+    if targets.is_empty() {
+        return json_err(request, "当前账号池为空");
+    }
+
+    let mut taken: Vec<String> = Vec::new();
+    let mut need_assign: Vec<(String, String, String)> = Vec::new();
+    let mut skipped = 0usize;
+    for (id, label, sc) in targets {
+        let existing = client::account_model(&sc);
+        let existing_spec = device_table::resolve_device_spec(existing.as_deref());
+        if only_unbound && !existing_spec.abi_fallback {
+            if let Some(m) = existing {
+                taken.push(m);
+            }
+            skipped += 1;
+        } else {
+            need_assign.push((id, label, sc));
+        }
+    }
+
+    let mut assigned_items = Vec::new();
+    let mut rebuilt_scopes = Vec::new();
+    for (idx, (id, label, sc)) in need_assign.into_iter().enumerate() {
+        let Some(picked) = device_table::pick_auto_model(&sc, salt.wrapping_add(idx as u64), &taken)
+        else {
+            continue;
+        };
+        if let Err(e) = client::save_account_model(&sc, Some(&picked)) {
+            return json_err_kind(request, &e);
+        }
+        taken.push(picked.clone());
+        rebuilt_scopes.push(sc);
+        let spec = device_table::resolve_device_spec(Some(&picked));
+        assigned_items.push(json!({
+            "id": id,
+            "label": label,
+            "model": picked,
+            "brand": spec.brand,
+            "name": spec.marketing_name,
+            "cpuModel": spec.cpu_model,
+            "osVersion": spec.os_version,
+        }));
+    }
+    if !rebuilt_scopes.is_empty() {
+        let mut st = lock_state(&state);
+        for sc in &rebuilt_scopes {
+            st.rebuild_client(sc);
+        }
+    }
+
+    json_ok(
+        request,
+        json!({
+            "total": assigned_items.len() + skipped,
+            "assigned": assigned_items.len(),
+            "skipped": skipped,
+            "items": assigned_items,
+            "note": format!(
+                "已为 {} 个账号分配互不重复的真实机型（跳过 {} 个已绑定账号），device_id 均保持不变",
+                assigned_items.len(),
+                skipped
+            ),
         }),
     )
 }

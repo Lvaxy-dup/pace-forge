@@ -94,51 +94,136 @@ function normalizePlanIssues(plan: PlanResponse): { severity: 'fatal' | 'warn' |
   });
 }
 
+// 默认起跑定位（高德 GCJ-02：经度 117.201678，纬度 34.220931）
+const DEFAULT_START_LAT = '34.220931';
+const DEFAULT_START_LNG = '117.201678';
+// 仅保存在 sessionStorage：切换页面/刷新保留，关闭标签页自动清除；长久保存走「存为预设」
+const RUN_STUDIO_DRAFT_KEY = 'pace_forge_run_studio_draft_v1';
+
+interface RunStudioDraft {
+  sportType: '1' | '4';
+  routeMode: 'free' | 'stadium' | 'draw';
+  lane: string;
+  distance: string;
+  paceMin: string;
+  paceMax: string;
+  autoDur: boolean;
+  duration: string;
+  naturalJitter: boolean;
+  altMin: string;
+  altMax: string;
+  steps: string;
+  noRoads: boolean;
+  whenMode: 'now' | 'at' | 'ago' | 'rand';
+  atTime: string;
+  daysAgo: string;
+  agoMin: string;
+  coordSys: 'gcj02' | 'bd09' | 'wgs84';
+  latStr: string;
+  lngStr: string;
+  endLatStr: string;
+  endLngStr: string;
+  selectedFenceIdx: string;
+  activePresetId: string;
+  showPreviewTrack: boolean;
+  fence: FenceItem | null;
+  checkpoints: CheckpointItem[];
+  drawnPoints: CoordLatLng[];
+  recommendInfo: RecommendResponse | null;
+  planResult: PlanResponse | null;
+  runResult: RunResponse | null;
+}
+
+function loadSessionDraft(): Partial<RunStudioDraft> {
+  try {
+    const raw = window.sessionStorage.getItem(RUN_STUDIO_DRAFT_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      return parsed as Partial<RunStudioDraft>;
+    }
+  } catch {
+    // 忽略损坏或禁用存储
+  }
+  return {};
+}
+
+function saveSessionDraft(draft: RunStudioDraft): void {
+  try {
+    window.sessionStorage.setItem(RUN_STUDIO_DRAFT_KEY, JSON.stringify(draft));
+  } catch {
+    // 若大轨迹超出配额，退回仅保存表单与手绘控制点
+    try {
+      const compact: RunStudioDraft = { ...draft, planResult: null, runResult: null };
+      window.sessionStorage.setItem(RUN_STUDIO_DRAFT_KEY, JSON.stringify(compact));
+    } catch {
+      // 隐私模式下忽略
+    }
+  }
+}
+
 export function RunStudioPage() {
   const queryClient = useQueryClient();
   const toast = useToast();
+  const [initialDraft] = useState<Partial<RunStudioDraft>>(() => loadSessionDraft());
 
-  // 核心表单参数
-  const [sportType, setSportType] = useState<'1' | '4'>('1');
-  const [routeMode, setRouteMode] = useState<'free' | 'stadium' | 'draw'>('free');
-  const [lane, setLane] = useState('1');
-  const [distance, setDistance] = useState('2.0');
-  const [paceMin, setPaceMin] = useState('6.5');
-  const [paceMax, setPaceMax] = useState('7.1');
-  const [autoDur, setAutoDur] = useState(true);
-  const [duration, setDuration] = useState('13.6');
-  const [naturalJitter, setNaturalJitter] = useState(true);
-  const [altMin, setAltMin] = useState('');
-  const [altMax, setAltMax] = useState('');
-  const [steps, setSteps] = useState('');
-  const [noRoads, setNoRoads] = useState(false);
+  // 核心表单参数（切换页面自动从 sessionStorage 恢复；关闭页面自动清除）
+  const [sportType, setSportType] = useState<'1' | '4'>(initialDraft.sportType === '4' ? '4' : '1');
+  const [routeMode, setRouteMode] = useState<'free' | 'stadium' | 'draw'>(
+    initialDraft.routeMode === 'stadium' || initialDraft.routeMode === 'draw' ? initialDraft.routeMode : 'free',
+  );
+  const [lane, setLane] = useState(initialDraft.lane ?? '1');
+  const [distance, setDistance] = useState(initialDraft.distance ?? '2.0');
+  const [paceMin, setPaceMin] = useState(initialDraft.paceMin ?? '7.6');
+  const [paceMax, setPaceMax] = useState(initialDraft.paceMax ?? '7.9');
+  const [autoDur, setAutoDur] = useState(initialDraft.autoDur ?? true);
+  const [duration, setDuration] = useState(initialDraft.duration ?? '15.5');
+  const [naturalJitter, setNaturalJitter] = useState(initialDraft.naturalJitter ?? true);
+  const [altMin, setAltMin] = useState(initialDraft.altMin ?? '');
+  const [altMax, setAltMax] = useState(initialDraft.altMax ?? '');
+  const [steps, setSteps] = useState(initialDraft.steps ?? '');
+  const [noRoads, setNoRoads] = useState(initialDraft.noRoads ?? false);
 
   // 时间模式
-  const [whenMode, setWhenMode] = useState<'now' | 'at' | 'ago' | 'rand'>('now');
-  const [atTime, setAtTime] = useState('07:30');
-  const [daysAgo, setDaysAgo] = useState('0');
-  const [agoMin, setAgoMin] = useState('60');
+  const [whenMode, setWhenMode] = useState<'now' | 'at' | 'ago' | 'rand'>(
+    initialDraft.whenMode === 'at' || initialDraft.whenMode === 'ago' || initialDraft.whenMode === 'rand'
+      ? initialDraft.whenMode
+      : 'now',
+  );
+  const [atTime, setAtTime] = useState(initialDraft.atTime ?? '07:30');
+  const [daysAgo, setDaysAgo] = useState(initialDraft.daysAgo ?? '0');
+  const [agoMin, setAgoMin] = useState(initialDraft.agoMin ?? '60');
 
-  // 坐标与围栏
-  const [coordSys, setCoordSys] = useState<'gcj02' | 'bd09' | 'wgs84'>('gcj02');
-  const [latStr, setLatStr] = useState('');
-  const [lngStr, setLngStr] = useState('');
-  const [endLatStr, setEndLatStr] = useState('');
-  const [endLngStr, setEndLngStr] = useState('');
-  const [selectedFenceIdx, setSelectedFenceIdx] = useState('');
+  // 坐标与围栏（默认起跑地址：纬度 34.220931，经度 117.201678，GCJ-02）
+  const [coordSys, setCoordSys] = useState<'gcj02' | 'bd09' | 'wgs84'>(
+    initialDraft.coordSys === 'bd09' || initialDraft.coordSys === 'wgs84' ? initialDraft.coordSys : 'gcj02',
+  );
+  const [latStr, setLatStr] = useState(
+    typeof initialDraft.latStr === 'string' ? initialDraft.latStr : DEFAULT_START_LAT,
+  );
+  const [lngStr, setLngStr] = useState(
+    typeof initialDraft.lngStr === 'string' ? initialDraft.lngStr : DEFAULT_START_LNG,
+  );
+  const [endLatStr, setEndLatStr] = useState(initialDraft.endLatStr ?? '');
+  const [endLngStr, setEndLngStr] = useState(initialDraft.endLngStr ?? '');
+  const [selectedFenceIdx, setSelectedFenceIdx] = useState(initialDraft.selectedFenceIdx ?? '');
 
   // 路线预设状态
-  const [activePresetId, setActivePresetId] = useState('');
+  const [activePresetId, setActivePresetId] = useState(initialDraft.activePresetId ?? '');
   const [presetModalOpen, setPresetModalOpen] = useState(false);
   const [presetName, setPresetName] = useState('');
   const [presetSaving, setPresetSaving] = useState(false);
 
   // 地图交互状态
   const [mapMode, setMapMode] = useState<'none' | 'pick-start' | 'pick-end' | 'draw' | 'blocker'>('none');
-  const [showPreviewTrack, setShowPreviewTrack] = useState(true);
-  const [fence, setFence] = useState<FenceItem | null>(null);
-  const [checkpoints, setCheckpoints] = useState<CheckpointItem[]>([]);
-  const [drawnPoints, setDrawnPoints] = useState<CoordLatLng[]>([]);
+  const [showPreviewTrack, setShowPreviewTrack] = useState(initialDraft.showPreviewTrack ?? true);
+  const [fence, setFence] = useState<FenceItem | null>(initialDraft.fence ?? null);
+  const [checkpoints, setCheckpoints] = useState<CheckpointItem[]>(
+    Array.isArray(initialDraft.checkpoints) ? initialDraft.checkpoints : [],
+  );
+  const [drawnPoints, setDrawnPoints] = useState<CoordLatLng[]>(
+    Array.isArray(initialDraft.drawnPoints) ? initialDraft.drawnPoints : [],
+  );
   const [blockers, setBlockers] = useState<CoordLatLng[][]>([]);
   const [activeBlocker, setActiveBlocker] = useState<CoordLatLng[]>([]);
 
@@ -146,15 +231,86 @@ export function RunStudioPage() {
   const [planLoading, setPlanLoading] = useState(false);
   const [pointsLoading, setPointsLoading] = useState(false);
   const [recommendLoading, setRecommendLoading] = useState(false);
-  const [recommendInfo, setRecommendInfo] = useState<RecommendResponse | null>(null);
-  const [planResult, setPlanResult] = useState<PlanResponse | null>(null);
-  const [runResult, setRunResult] = useState<RunResponse | null>(null);
+  const [recommendInfo, setRecommendInfo] = useState<RecommendResponse | null>(
+    initialDraft.recommendInfo ?? null,
+  );
+  const [planResult, setPlanResult] = useState<PlanResponse | null>(initialDraft.planResult ?? null);
+  const [runResult, setRunResult] = useState<RunResponse | null>(initialDraft.runResult ?? null);
   const [confirmState, setConfirmState] = useState<{
     dist: number;
     dur: number;
     startPreview: StartTimePreview | null;
   } | null>(null);
   const [submitLoading, setSubmitLoading] = useState(false);
+
+  // 自动暂存到 sessionStorage：切换菜单页面返回不丢数据，关闭标签页自动清除
+  useEffect(() => {
+    saveSessionDraft({
+      sportType,
+      routeMode,
+      lane,
+      distance,
+      paceMin,
+      paceMax,
+      autoDur,
+      duration,
+      naturalJitter,
+      altMin,
+      altMax,
+      steps,
+      noRoads,
+      whenMode,
+      atTime,
+      daysAgo,
+      agoMin,
+      coordSys,
+      latStr,
+      lngStr,
+      endLatStr,
+      endLngStr,
+      selectedFenceIdx,
+      activePresetId,
+      showPreviewTrack,
+      fence,
+      checkpoints,
+      drawnPoints,
+      recommendInfo,
+      planResult,
+      runResult,
+    });
+  }, [
+    sportType,
+    routeMode,
+    lane,
+    distance,
+    paceMin,
+    paceMax,
+    autoDur,
+    duration,
+    naturalJitter,
+    altMin,
+    altMax,
+    steps,
+    noRoads,
+    whenMode,
+    atTime,
+    daysAgo,
+    agoMin,
+    coordSys,
+    latStr,
+    lngStr,
+    endLatStr,
+    endLngStr,
+    selectedFenceIdx,
+    activePresetId,
+    showPreviewTrack,
+    fence,
+    checkpoints,
+    drawnPoints,
+    recommendInfo,
+    planResult,
+    runResult,
+  ]);
 
   const { data: fencesData } = useQuery({
     queryKey: ['fences'],
@@ -384,6 +540,7 @@ export function RunStudioPage() {
 
   const handleLoadPreset = (id: string) => {
     setActivePresetId(id);
+    if (!id) return;
     const p = presets.find((x) => x.id === id);
     if (!p) return;
     setSportType(p.sportType === 4 ? '4' : '1');
@@ -396,12 +553,52 @@ export function RunStudioPage() {
     setAltMax(p.altMax !== undefined ? String(p.altMax) : '');
     setNoRoads(Boolean(p.noRoads));
     setCoordSys('gcj02');
-    setLatStr(p.centerLat !== undefined ? String(p.centerLat) : '');
-    setLngStr(p.centerLng !== undefined ? String(p.centerLng) : '');
+    setLatStr(p.centerLat !== undefined ? String(p.centerLat) : DEFAULT_START_LAT);
+    setLngStr(p.centerLng !== undefined ? String(p.centerLng) : DEFAULT_START_LNG);
     setEndLatStr(p.endLat !== undefined ? String(p.endLat) : '');
     setEndLngStr(p.endLng !== undefined ? String(p.endLng) : '');
     setDrawnPoints(p.customPath || []);
     toast.push(`已加载路线预设「${p.name}」`, 'success');
+  };
+
+  const handleResetDraft = () => {
+    try {
+      window.sessionStorage.removeItem(RUN_STUDIO_DRAFT_KEY);
+    } catch {
+      // 忽略
+    }
+    setSportType('1');
+    setRouteMode('free');
+    setLane('1');
+    setDistance('2.0');
+    setPaceMin('7.6');
+    setPaceMax('7.9');
+    setAutoDur(true);
+    setDuration('15.5');
+    setNaturalJitter(true);
+    setAltMin('');
+    setAltMax('');
+    setSteps('');
+    setNoRoads(false);
+    setWhenMode('now');
+    setAtTime('07:30');
+    setDaysAgo('0');
+    setAgoMin('60');
+    setCoordSys('gcj02');
+    setLatStr(DEFAULT_START_LAT);
+    setLngStr(DEFAULT_START_LNG);
+    setEndLatStr('');
+    setEndLngStr('');
+    setSelectedFenceIdx('');
+    setActivePresetId('');
+    setShowPreviewTrack(true);
+    setFence(null);
+    setCheckpoints([]);
+    setDrawnPoints([]);
+    setRecommendInfo(null);
+    setPlanResult(null);
+    setRunResult(null);
+    toast.push(`已重置为默认配置（默认起点 ${DEFAULT_START_LAT}, ${DEFAULT_START_LNG}）`, 'info');
   };
 
   const handleSavePreset = async () => {
@@ -707,7 +904,7 @@ export function RunStudioPage() {
         <div>
           <h1 className="text-xl font-bold tracking-tight text-[var(--ink)]">刷跑中心</h1>
           <p className="text-xs text-[var(--muted)]">
-            实时主体配速安全区预警 + 路线预设库 + 一键反向跑，先自检再提交
+            切换页面自动暂存草稿（关闭页面自动清除）· 点击「存为预设」长久保存 · 先自检再提交
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -778,10 +975,16 @@ export function RunStudioPage() {
             </Button>
           )}
         </div>
-        <Button variant="outline" size="sm" onClick={handleReverseRoute}>
-          <ArrowLeftRight className="size-3.5" />
-          一键反向跑
-        </Button>
+        <div className="flex items-center gap-2">
+          <Button variant="ghost" size="sm" onClick={handleResetDraft} title="清空当前会话草稿并恢复默认起点">
+            <RotateCcw className="size-3.5" />
+            重置默认
+          </Button>
+          <Button variant="outline" size="sm" onClick={handleReverseRoute}>
+            <ArrowLeftRight className="size-3.5" />
+            一键反向跑
+          </Button>
+        </div>
       </Card>
 
       {/* Main Split Workspace */}

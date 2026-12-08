@@ -41,13 +41,31 @@ function pickRecordRows(d: Record<string, unknown> | undefined): Record<string, 
   return [];
 }
 
+function rawToKm(v: number, timeSec: number): number {
+  if (!Number.isFinite(v) || v <= 0) return 0;
+  // 校园跑单次不可能 ≥ 50km；若按公里折算速度 > 12 m/s 也必然原本就是米（如 191m/102s）
+  if (v >= 50) return v / 1000;
+  if (timeSec > 0 && (v * 1000) / timeSec > 12) return v / 1000;
+  return v;
+}
+
 function distKm(r: Record<string, unknown>): number {
   if (typeof r.distanceKm === 'number' && r.distanceKm > 0) return r.distanceKm;
-  for (const k of ['totalDistance', 'totalDis', 'total_distance', 'distance']) {
+  if (typeof r.totalDistance === 'number' && r.totalDistance > 0) return r.totalDistance / 1000;
+  const secs = Number(r.totalTime ?? r.total_time ?? r.runTime ?? 0);
+  for (const k of ['totalDis', 'total_distance', 'distance']) {
     const v = Number(r[k]);
-    if (Number.isFinite(v) && v > 0) return v < 200 ? v : v / 1000;
+    if (Number.isFinite(v) && v > 0) return rawToKm(v, Number.isFinite(secs) ? secs : 0);
   }
   return 0;
+}
+
+function nonScoringLabel(r: Record<string, unknown>): string | null {
+  const st = Number(r.sportType ?? r.sport_type ?? 0);
+  if (st === 6) return '户外跑·不计学分';
+  if (st === 4) return '自由跑·不计学分';
+  if (st > 0 && st !== 1) return `类型#${st}·不计学分`;
+  return null;
 }
 
 export function AuditPage() {
@@ -567,13 +585,18 @@ export function AuditPage() {
                           : 'border-[var(--border)] bg-[var(--subtle)]/30 hover:bg-[var(--subtle)]/70',
                       )}
                     >
-                      <div className="flex items-center justify-between">
+                      <div className="flex items-center justify-between gap-2">
                         <span className="font-mono-num text-base font-bold text-[var(--ink)]">
                           {km.toFixed(2)} km
                         </span>
-                        <Badge tone={valid ? 'success' : 'danger'}>
-                          {valid ? '有效' : '未达标'}
-                        </Badge>
+                        <div className="flex items-center gap-1">
+                          {nonScoringLabel(r) && (
+                            <Badge tone="neutral">{nonScoringLabel(r)}</Badge>
+                          )}
+                          <Badge tone={valid ? 'success' : 'danger'}>
+                            {valid ? '有效' : '未达标'}
+                          </Badge>
+                        </div>
                       </div>
                       <div className="font-mono-num mt-1 flex flex-wrap items-center gap-2 text-[11px] text-[var(--muted)]">
                         <span>{formatDateTime((r.startTime ?? r.start_time) as number)}</span>
@@ -694,16 +717,20 @@ export function AuditPage() {
             {/* Detail KV（补全原项目 detailHtml 全部字段 + 逐条规则裁定） */}
             {detailData && (() => {
               const totalKmVal = distKm(detailData);
-              const rawValidD = Number(
-                detailData.validDistance ?? detailData.validDis ?? detailData.valid_distance ?? 0,
-              );
-              const validKmVal = rawValidD > 0 ? (rawValidD < 200 ? rawValidD : rawValidD / 1000) : 0;
               const totalSec = Math.round(
                 Number(detailData.totalTime ?? detailData.total_time ?? detailData.runTime ?? 0),
               );
               const validSec = Math.round(
                 Number(detailData.validTime ?? detailData.valid_time ?? 0),
               );
+              const validKmVal =
+                typeof detailData.validDistance === 'number' && detailData.validDistance > 0
+                  ? detailData.validDistance / 1000
+                  : rawToKm(
+                      Number(detailData.validDis ?? detailData.valid_distance ?? 0),
+                      validSec || totalSec,
+                    );
+              const nonScoreTag = nonScoringLabel(detailData);
               const freq = Math.round(
                 Number(detailData.avgStepFreq ?? detailData.avg_step_freq ?? detailData.stepFreq ?? 0),
               );
@@ -743,6 +770,12 @@ export function AuditPage() {
                       <span className="text-[11px] text-[var(--muted)]">{statusInfo}</span>
                     )}
                   </div>
+
+                  {nonScoreTag && (
+                    <div className="rounded-xl border border-[var(--border)] bg-[var(--subtle)]/70 px-3 py-2 text-[11px] text-[var(--muted)]">
+                      该记录为 <b className="text-[var(--ink)]">{nonScoreTag}</b>：服务端对户外/自由跑不设最低距离与打卡点门槛，因此只要正常结束都会标为「有效」，但不会计入学期有效次数。
+                    </div>
+                  )}
 
                   <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
                     <div className="rounded-xl bg-[var(--subtle)]/50 p-2.5">

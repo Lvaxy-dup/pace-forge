@@ -131,14 +131,20 @@ impl DeviceProfile {
     /// 同上，但 HOME 基目录由调用方指定（测试注入隔离目录用）。
     pub(crate) fn for_account_in(base: &std::path::Path, scope: &str) -> Self {
         let device_id = persistent_device_id_in(base, scope);
+        let model = device_model_in(base, scope);
+        let spec = crate::api::device_table::resolve_device_spec(model.as_deref());
         let mut d = Self {
             device_id: device_id.clone(),
             ..Self::base()
         };
-        // 账号级机型：设了就发 SoC 型号，没设仍然是 ABI（与历史行为一致）。
-        // device_id 不参与这次计算，所以换机型不会换设备。
-        d.cpu_model = resolve_cpu_model(device_model_in(base, scope).as_deref());
-        d.fill_derived_identity(&device_id);
+        // 账号级整套硬件画像联动：cpuModel / deviceName / osVersion / 分辨率全部自洽。
+        // device_id 不参与这次计算，所以换机型绝不换设备锁（不触发 10121）。
+        d.cpu_model = spec.cpu_model;
+        d.device_name = spec.device_name;
+        d.os_version = spec.os_version;
+        d.physic_pixel = spec.physic_pixel;
+        d.logic_pixel = spec.logic_pixel;
+        d.fill_derived_identity(&device_id, spec.release_year);
         d
     }
 
@@ -151,8 +157,8 @@ impl DeviceProfile {
     ///
     /// 全部是对 `device_id` 的确定性派生，所以同一账号每次跑都完全一致——
     /// 真机这些值从系统 API 读，一年都不会变；每次提交都换一茬等于自报
-    /// 改机。安装时间用一个落在合理区间的固定值，也不用当前时间。
-    fn fill_derived_identity(&mut self, seed: &str) {
+    /// 改机。安装时间基准按机型上市年份对齐，避免 2025 新机出现 2023 年安装记录。
+    fn fill_derived_identity(&mut self, seed: &str, release_year: u16) {
         let h = |salt: &str| -> String {
             let mut hasher = Sha256::new();
             hasher.update(seed.as_bytes());
@@ -207,11 +213,17 @@ impl DeviceProfile {
             .chain(std::iter::once(&check))
             .map(std::string::ToString::to_string)
             .collect();
-        // 安装/更新时间：从 device_id 派生一个落在 2023-2024 的固定时刻
-        let base = 1_690_000_000_000i64; // 2023-07
+        // 安装/更新时间：从 device_id 确定性派生，基准对齐机型上市年份（不早于上市时间，也不晚于当前）
+        let base = match release_year {
+            y if y >= 2025 => 1_742_000_000_000i64, // 2025-03
+            2024 => 1_715_000_000_000i64,           // 2024-05
+            _ => 1_690_000_000_000i64,              // 2023-07（存量默认）
+        };
         let off: i64 = i64::from(u32::from_str_radix(&h("inst")[..8], 16).unwrap_or(0));
-        self.app_install_time = base + off % (180 * 86_400_000);
-        self.app_update_time = self.app_install_time + off % (7 * 86_400_000);
+        let now_cap = crate::crypto::envelope::now_ms().saturating_sub(86_400_000);
+        let install = (base + off % (180 * 86_400_000)).min(now_cap.max(base));
+        self.app_install_time = install;
+        self.app_update_time = (install + off % (7 * 86_400_000)).min(now_cap.max(install));
     }
 
     /// 不隔离的默认构造（单账号 / CLI 用）。
@@ -1023,6 +1035,31 @@ mod tests {
             injected.parent().unwrap(),
             t.home(),
             "设备标识必须写在注入基目录下"
+        );
+    }
+
+    /// 绑定新机型必须联动整套硬件头，同时 100% 保持原 device_id 不变（防 10121 锁号）。
+    #[test]
+    fn binding_model_couples_full_profile_without_changing_device_id() {
+        let t = TestDir::new("client-model-couple");
+        let before = DeviceProfile::for_account_in(t.home(), "u_couple");
+        assert_eq!(before.cpu_model, "arm64-v8a");
+        assert_eq!(before.device_name, "Android Device");
+        assert_eq!(before.os_version, "13");
+
+        // 写入 2025 年发布的 Xiaomi 15（SM8750 / Android 15 / 1200x2670）
+        save_account_model_in(t.home(), "u_couple", Some("24129PN74C")).expect("保存机型");
+        let after = DeviceProfile::for_account_in(t.home(), "u_couple");
+        assert_eq!(after.device_id, before.device_id, "换机型绝不能改变 device_id");
+        assert_eq!(after.cpu_model, "SM8750");
+        assert_eq!(after.device_name, "24129PN74C");
+        assert_eq!(after.os_version, "15");
+        assert_eq!(after.physic_pixel, "1200x2670");
+        assert_eq!(after.logic_pixel, "400x890");
+        assert!(
+            after.app_install_time >= 1_742_000_000_000,
+            "2025 新机安装时间 {} 不应早于 2025-03",
+            after.app_install_time
         );
     }
 }

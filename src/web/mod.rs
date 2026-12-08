@@ -38,8 +38,9 @@ use crate::web::state::{AccountSessionAction, Shared, State, lock_state};
 use routes::{
     handle_accounts, handle_add_account, handle_ai_list, handle_ai_records, handle_ai_submit,
     handle_audit, handle_backup_export, handle_backup_import, handle_batch, handle_blockers_get,
-    handle_blockers_put, handle_cheat, handle_del_account, handle_device_get, handle_device_put,
-    handle_egress_put, handle_fences, handle_gmttime, handle_login, handle_login_all,
+    handle_blockers_put, handle_cheat, handle_del_account, handle_device_auto, handle_device_get,
+    handle_device_put, handle_egress_put, handle_fences, handle_gmttime, handle_login,
+    handle_login_all,
     handle_login_one, handle_logout_one, handle_netcheck, handle_obs_fetch, handle_overview,
     handle_plan, handle_points, handle_presets_delete, handle_presets_get, handle_presets_save,
     handle_raw, handle_recommend, handle_record_detail, handle_records, handle_run,
@@ -278,6 +279,13 @@ fn handle(mut request: tiny_http::Request, state: Shared) -> Result<(), Error> {
                 Err(e) => return json_err_code(request, 400, &e.to_string()),
             };
             handle_device_put(request, state, &body)
+        }
+        (Method::Post, "/api/device/auto") => {
+            let body = match read_json(&mut request) {
+                Ok(v) => v,
+                Err(e) => return json_err_code(request, 400, &e.to_string()),
+            };
+            handle_device_auto(request, state, &body)
         }
         (Method::Get, "/api/cheat") => handle_cheat(request, state, &query),
         (Method::Get, "/api/blockers") => handle_blockers_get(request),

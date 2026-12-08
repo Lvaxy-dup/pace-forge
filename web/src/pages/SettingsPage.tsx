@@ -1,7 +1,8 @@
-import { useEffect, useState, type ChangeEvent } from 'react';
+import { useEffect, useMemo, useState, type ChangeEvent } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  AlertTriangle,
   Archive,
   CheckCircle2,
   Cpu,
@@ -14,7 +15,9 @@ import {
   RefreshCw,
   Search,
   Shield,
+  Smartphone,
   Upload,
+  Wand2,
   Wifi,
 } from 'lucide-react';
 import { api } from '@/api/client';
@@ -38,7 +41,9 @@ export function SettingsPage() {
   const [selectedBrand, setSelectedBrand] = useState('');
   const [selectedModel, setSelectedModel] = useState('');
   const [selectedPlatform, setSelectedPlatform] = useState('');
+  const [presetBrand, setPresetBrand] = useState('全部');
   const [devSaving, setDevSaving] = useState(false);
+  const [devAutoBusy, setDevAutoBusy] = useState(false);
 
   const { data: devMeta, isPending: devPending, refetch: refetchDev } = useQuery({
     queryKey: ['device-meta'],
@@ -58,22 +63,80 @@ export function SettingsPage() {
     enabled: tab === 'device' && devQuery.trim().length >= 2,
   });
 
-  const handleSaveDevice = async (clear = false) => {
+  const curatedList = devMeta?.curated ?? [];
+  const curatedBrands = useMemo(() => {
+    const set = new Set<string>();
+    for (const item of curatedList) set.add(item.brand);
+    return ['全部', ...Array.from(set)];
+  }, [curatedList]);
+
+  const filteredCurated = useMemo(() => {
+    if (presetBrand === '全部') return curatedList;
+    return curatedList.filter((c) => c.brand === presetBrand);
+  }, [curatedList, presetBrand]);
+
+  // 检测用户当前选中的型号是否缺少内置芯片映射（防止静默落回 arm64-v8a）
+  const pendingModelCode = (selectedModel || devQuery.trim()).trim();
+  const pendingNeedsPlatform = useMemo(() => {
+    if (!pendingModelCode || selectedPlatform) return false;
+    const hitCurated = curatedList.some((c) => c.model.toLowerCase() === pendingModelCode.toLowerCase());
+    if (hitCurated) return false;
+    const hitPlatform = (devMeta?.platforms ?? []).some(
+      (p) => p.code.toLowerCase() === pendingModelCode.toLowerCase(),
+    );
+    if (hitPlatform) return false;
+    const hitSearch = (devSearchRes?.results ?? []).find((r) => r.model === pendingModelCode);
+    if (hitSearch?.hasSoc) return false;
+    const hitBrand = (devBrandRes?.results ?? []).find((r) => r.model === pendingModelCode);
+    if (hitBrand?.hasSoc) return false;
+    return true;
+  }, [pendingModelCode, selectedPlatform, curatedList, devMeta?.platforms, devSearchRes, devBrandRes]);
+
+  const handleSaveDevice = async (clear = false, directModel?: string) => {
     setDevSaving(true);
     try {
+      const targetModel = clear ? null : (directModel ?? (selectedModel || devQuery.trim() || null));
       await api.saveDevice(
         clear
           ? { model: null }
-          : { model: selectedModel || devQuery.trim() || null, platform: selectedPlatform || undefined },
+          : { model: targetModel, platform: directModel ? undefined : selectedPlatform || undefined },
       );
+      if (directModel) {
+        setSelectedModel(directModel);
+        setDevQuery(directModel);
+        setSelectedPlatform('');
+      }
       await refetchDev();
       await queryClient.invalidateQueries({ queryKey: ['overview'] });
       await queryClient.invalidateQueries({ queryKey: ['accounts'] });
-      toast.push(clear ? '已恢复默认 ABI（arm64-v8a）' : '设备机型已更新并立即生效', 'success');
+      toast.push(
+        clear ? '已恢复默认 ABI（arm64-v8a）' : '整套设备指纹已更新并立即生效（device_id 未变）',
+        'success',
+      );
     } catch (err) {
       toast.push(err instanceof Error ? err.message : '保存机型失败', 'error');
     } finally {
       setDevSaving(false);
+    }
+  };
+
+  const handleAutoDevice = async (all = false) => {
+    setDevAutoBusy(true);
+    try {
+      const res = await api.autoDevice({ all, onlyUnbound: true });
+      await refetchDev();
+      await queryClient.invalidateQueries({ queryKey: ['overview'] });
+      await queryClient.invalidateQueries({ queryKey: ['accounts'] });
+      if (!all && res.model) {
+        setSelectedModel(res.model);
+        setDevQuery(res.model);
+        setSelectedPlatform('');
+      }
+      toast.push(res.note || '已自动匹配主流真机', 'success');
+    } catch (err) {
+      toast.push(err instanceof Error ? err.message : '自动匹配机型失败', 'error');
+    } finally {
+      setDevAutoBusy(false);
     }
   };
 
@@ -312,47 +375,209 @@ export function SettingsPage() {
 
       {/* TAB 2: 设备机型 */}
       {tab === 'device' && (
-        <Card className="space-y-4 p-6">
-          <div className="flex flex-wrap items-center justify-between gap-2">
+        <Card className="space-y-5 p-6">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h2 className="text-base font-semibold text-[var(--ink)]">账号设备机型（cpuModel）</h2>
+              <h2 className="text-base font-semibold text-[var(--ink)]">账号设备机型与硬件指纹</h2>
               <p className="text-xs text-[var(--muted)]">
-                按当前账号独立落盘，修改机型不会改变 device_id，不会触发 10121 锁号。
+                一账号一机独立落盘，联动 cpuModel / deviceName / 系统版本 / 屏幕分辨率与合理安装时间，原 device_id 绝不改变（不触发 10121 锁号）。
               </p>
             </div>
-            <Badge tone={devMeta?.abiFallback ? 'warn' : 'success'}>
-              当前发出：{devMeta?.cpuModel || 'arm64-v8a'}
-            </Badge>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="primary"
+                size="sm"
+                loading={devAutoBusy}
+                onClick={() => void handleAutoDevice(false)}
+              >
+                <Wand2 className="size-3.5" />
+                一键智能匹配真机
+              </Button>
+              {(devMeta?.accountCount ?? 0) > 1 && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  loading={devAutoBusy}
+                  onClick={() => void handleAutoDevice(true)}
+                >
+                  <Smartphone className="size-3.5" />
+                  多号防撞机分配{devMeta?.unboundCount ? ` (${devMeta.unboundCount} 未绑)` : ''}
+                </Button>
+              )}
+            </div>
           </div>
 
           {devPending ? (
             <Spinner />
           ) : (
             <>
-              <div className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
-                <div className="rounded-xl bg-[var(--subtle)]/60 p-3">
-                  <span className="text-[var(--muted)]">已绑定型号</span>
-                  <div className="font-mono-num mt-1 font-semibold text-[var(--ink)]">
-                    {devMeta?.model || '未设置（ABI 兜底）'}
+              {/* 风险体检条 */}
+              {(devMeta?.health?.warnings?.length ?? 0) > 0 ? (
+                <div className="space-y-1.5 rounded-xl border border-[var(--warn-border)] bg-[var(--warn-soft)] p-3 text-xs text-[var(--warn-text)]">
+                  <div className="flex items-center justify-between gap-2 font-semibold">
+                    <span className="inline-flex items-center gap-1.5">
+                      <AlertTriangle className="size-4 shrink-0" />
+                      当前设备指纹存在 {devMeta!.health!.warnings.length} 项优化建议
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleAutoDevice(false)}
+                      className="cursor-pointer font-semibold text-[var(--brand-text)] hover:underline"
+                    >
+                      一键修复
+                    </button>
                   </div>
+                  <ul className="list-disc space-y-0.5 pl-5 text-[11px]">
+                    {devMeta!.health!.warnings.map((w, i) => (
+                      <li key={i}>{w}</li>
+                    ))}
+                  </ul>
                 </div>
-                <div className="rounded-xl bg-[var(--subtle)]/60 p-3">
-                  <span className="text-[var(--muted)]">官方目录命中</span>
-                  <div className="mt-1 font-semibold text-[var(--ink)]">
-                    {devMeta?.catalogHit
-                      ? `${devMeta.catalogHit.brand} ${devMeta.catalogHit.name} (${devMeta.catalogHit.codename})`
-                      : `已内置 ${devMeta?.devices ?? 0} 条机型目录`}
-                  </div>
+              ) : (
+                <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--brand)]/30 bg-[var(--brand)]/5 px-3 py-2 text-xs text-[var(--brand-text)]">
+                  <span className="inline-flex items-center gap-1.5 font-medium">
+                    <CheckCircle2 className="size-4 shrink-0" />
+                    完整真机指纹已生效（
+                    {devMeta?.fingerprint?.brand ? `${devMeta.fingerprint.brand} ` : ''}
+                    {devMeta?.fingerprint?.marketingName || devMeta?.model}）· 无 ABI 兜底与撞机风险
+                  </span>
+                  <Badge tone="success">{devMeta?.cpuModel}</Badge>
                 </div>
-              </div>
+              )}
 
+              {/* 实时请求头指纹预览（所见即所得） */}
+              {devMeta?.fingerprint && (
+                <div className="space-y-2 rounded-xl border border-[var(--border)] bg-[var(--subtle)]/40 p-3.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--ink)]">
+                      <Cpu className="size-3.5 text-[var(--brand)]" />
+                      当前实际发出请求头预览（所见即所得）
+                    </span>
+                    <span className="font-mono-num text-[11px] text-[var(--muted)]">
+                      App v{devMeta.fingerprint.appVersion}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2.5 text-xs sm:grid-cols-3">
+                    <div className="rounded-lg bg-[var(--surface)] px-2.5 py-2 border border-[var(--border)]/60">
+                      <div className="text-[10px] text-[var(--muted)]">deviceName</div>
+                      <div className="font-mono-num mt-0.5 font-semibold text-[var(--ink)]">
+                        {devMeta.fingerprint.deviceName}
+                      </div>
+                    </div>
+                    <div className="rounded-lg bg-[var(--surface)] px-2.5 py-2 border border-[var(--border)]/60">
+                      <div className="text-[10px] text-[var(--muted)]">cpuModel</div>
+                      <div className="font-mono-num mt-0.5 font-semibold text-[var(--ink)]">
+                        {devMeta.fingerprint.cpuModel}
+                      </div>
+                    </div>
+                    <div className="rounded-lg bg-[var(--surface)] px-2.5 py-2 border border-[var(--border)]/60">
+                      <div className="text-[10px] text-[var(--muted)]">osVersion</div>
+                      <div className="font-mono-num mt-0.5 font-semibold text-[var(--ink)]">
+                        Android {devMeta.fingerprint.osVersion}
+                      </div>
+                    </div>
+                    <div className="rounded-lg bg-[var(--surface)] px-2.5 py-2 border border-[var(--border)]/60">
+                      <div className="text-[10px] text-[var(--muted)]">physicPixel / logicPixel</div>
+                      <div className="font-mono-num mt-0.5 font-semibold text-[var(--ink)]">
+                        {devMeta.fingerprint.physicPixel} · {devMeta.fingerprint.logicPixel}
+                      </div>
+                    </div>
+                    <div className="rounded-lg bg-[var(--surface)] px-2.5 py-2 border border-[var(--border)]/60">
+                      <div className="text-[10px] text-[var(--muted)]">DeviceId（锁定不变）</div>
+                      <div className="font-mono-num mt-0.5 font-semibold text-[var(--ink)]">
+                        {devMeta.fingerprint.deviceIdMasked || '—'}
+                      </div>
+                    </div>
+                    <div className="rounded-lg bg-[var(--surface)] px-2.5 py-2 border border-[var(--border)]/60">
+                      <div className="text-[10px] text-[var(--muted)]">appInstallTime（对齐上市年）</div>
+                      <div className="font-mono-num mt-0.5 font-semibold text-[var(--ink)]">
+                        {devMeta.fingerprint.appInstallTime
+                          ? new Date(devMeta.fingerprint.appInstallTime).toISOString().slice(0, 10)
+                          : '—'}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* 主流国行真机预设快选 */}
+              {curatedList.length > 0 && (
+                <div className="space-y-3 border-t border-[var(--border)] pt-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-xs font-semibold text-[var(--ink)]">
+                        主流国行真机预设（共 {curatedList.length} 款 · 点击即整套绑定）
+                      </h3>
+                      <p className="text-[11px] text-[var(--muted)]">
+                        已内置完整 SoC、系统版本与屏幕分辨率，无需手工查平台代号
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {curatedBrands.map((b) => (
+                      <button
+                        key={b}
+                        type="button"
+                        onClick={() => setPresetBrand(b)}
+                        className={cn(
+                          'cursor-pointer rounded-lg px-2.5 py-1 text-xs font-medium transition-colors',
+                          presetBrand === b
+                            ? 'bg-[var(--brand)] text-white'
+                            : 'bg-[var(--subtle)] text-[var(--muted)] hover:text-[var(--ink)]',
+                        )}
+                      >
+                        {b}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="grid max-h-60 grid-cols-1 gap-2 overflow-y-auto pr-1 sm:grid-cols-2 lg:grid-cols-3">
+                    {filteredCurated.map((item) => {
+                      const active = devMeta?.model === item.model;
+                      return (
+                        <button
+                          key={item.model}
+                          type="button"
+                          disabled={devSaving}
+                          onClick={() => void handleSaveDevice(false, item.model)}
+                          className={cn(
+                            'cursor-pointer rounded-xl border p-2.5 text-left transition-all',
+                            active
+                              ? 'border-[var(--brand)] bg-[var(--brand)]/8'
+                              : 'border-[var(--border)] bg-[var(--subtle)]/30 hover:border-[var(--brand)]/60 hover:bg-[var(--subtle)]/70',
+                          )}
+                        >
+                          <div className="flex items-center justify-between gap-1.5">
+                            <span className="truncate text-xs font-semibold text-[var(--ink)]">
+                              {item.name}
+                            </span>
+                            <span className="font-mono-num shrink-0 rounded bg-[var(--surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--brand-text)] border border-[var(--border)]">
+                              {item.soc}
+                            </span>
+                          </div>
+                          <div className="font-mono-num mt-1 flex items-center justify-between text-[10px] text-[var(--muted)]">
+                            <span>{item.model}</span>
+                            <span>
+                              A{item.osVersion} · {item.physicPixel}
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* 高级：官方目录搜索 / 冷门机型自定义芯片绑定 */}
               <div className="space-y-3 border-t border-[var(--border)] pt-4">
+                <div className="text-xs font-semibold text-[var(--ink)]">
+                  高级：从 {devMeta?.devices ?? 0} 条官方目录搜索或手动绑定冷门机型
+                </div>
                 <div className="relative">
                   <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-[var(--muted)]" />
                   <input
                     value={devQuery}
                     onChange={(e) => setDevQuery(e.target.value)}
-                    placeholder="搜索机型或代号，如 Xiaomi 13 / 2211133C..."
+                    placeholder="搜索机型、营销名或代号，如 Xiaomi 15 / Mate 60 / PJD110..."
                     className="h-9 w-full rounded-xl border border-[var(--border)] bg-[var(--subtle)]/50 pr-3 pl-9 text-sm"
                   />
                 </div>
@@ -367,9 +592,21 @@ export function SettingsPage() {
                           setSelectedModel(r.model);
                           setDevQuery(r.model);
                         }}
-                        className="cursor-pointer rounded-lg border border-[var(--border)] bg-[var(--subtle)]/60 px-2.5 py-1 text-xs hover:border-[var(--brand)]"
+                        className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--subtle)]/60 px-2.5 py-1 text-xs hover:border-[var(--brand)]"
                       >
-                        {r.brand} {r.name} <span className="font-mono-num text-[var(--muted)]">({r.model})</span>
+                        <span>
+                          {r.brand} {r.name}{' '}
+                          <span className="font-mono-num text-[var(--muted)]">({r.model})</span>
+                        </span>
+                        {r.hasSoc && r.soc ? (
+                          <span className="rounded bg-[var(--brand)]/15 px-1 text-[10px] font-medium text-[var(--brand-text)]">
+                            {r.soc}
+                          </span>
+                        ) : (
+                          <span className="rounded bg-[var(--warn-soft)] px-1 text-[10px] text-[var(--warn-text)]">
+                            需选芯片
+                          </span>
+                        )}
                       </button>
                     ))}
                   </div>
@@ -394,13 +631,16 @@ export function SettingsPage() {
 
                   <select
                     value={selectedModel}
-                    onChange={(e) => setSelectedModel(e.target.value)}
+                    onChange={(e) => {
+                      setSelectedModel(e.target.value);
+                      setDevQuery(e.target.value);
+                    }}
                     className="h-9 rounded-xl border border-[var(--border)] bg-[var(--subtle)]/50 px-3 text-sm"
                   >
                     <option value="">选择机型…</option>
                     {(devBrandRes?.results ?? []).map((m) => (
                       <option key={m.model} value={m.model}>
-                        {m.name} ({m.model})
+                        {m.name} ({m.model}){m.hasSoc && m.soc ? ` · ${m.soc}` : ' · 需选芯片'}
                       </option>
                     ))}
                   </select>
@@ -410,7 +650,7 @@ export function SettingsPage() {
                     onChange={(e) => setSelectedPlatform(e.target.value)}
                     className="h-9 rounded-xl border border-[var(--border)] bg-[var(--subtle)]/50 px-3 text-sm"
                   >
-                    <option value="">芯片平台（可选）</option>
+                    <option value="">芯片平台（冷门机型必选）</option>
                     {(devMeta?.platforms ?? []).map((p) => (
                       <option key={p.code} value={p.code}>
                         {p.code} → {p.soc} ({p.name})
@@ -418,6 +658,15 @@ export function SettingsPage() {
                     ))}
                   </select>
                 </div>
+
+                {pendingNeedsPlatform && (
+                  <div className="flex items-center gap-2 rounded-xl border border-[var(--warn-border)] bg-[var(--warn-soft)] px-3 py-2 text-xs text-[var(--warn-text)]">
+                    <AlertTriangle className="size-3.5 shrink-0" />
+                    <span>
+                      型号 <b className="font-mono-num">{pendingModelCode}</b> 不在内置主流表里，请在右侧「芯片平台」选择对应芯片（否则 cpuModel 仍会回退 arm64-v8a）。
+                    </span>
+                  </div>
+                )}
 
                 <div className="flex flex-wrap gap-2">
                   <Button

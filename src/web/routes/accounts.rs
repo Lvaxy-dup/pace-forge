@@ -120,9 +120,13 @@ pub(crate) fn handle_add_account(
             )
         }
         Ok(LoginOutcome::NeedCaptcha { uuid, message }) => {
+            eprintln!("[login] 添加账号需要二次验证 ({username}): {message} (uuid={uuid})");
             json_err(request, &format!("{message}（uuid={uuid}）"))
         }
-        Err(e) => json_err_kind(request, &e),
+        Err(e) => {
+            eprintln!("[login] 添加账号失败 ({username}): {e}");
+            json_err_kind(request, &e)
+        }
     }
 }
 
@@ -260,8 +264,14 @@ pub(crate) fn handle_login_one(
                 json!({"id": id, "name": profile.name, "uid": profile.uid}),
             )
         }
-        Ok(LoginOutcome::NeedCaptcha { message, .. }) => json_err(request, &message),
-        Err(e) => json_err_kind(request, &e),
+        Ok(LoginOutcome::NeedCaptcha { message, .. }) => {
+            eprintln!("[login] 单号重登需要验证 ({username}): {message}");
+            json_err(request, &message)
+        }
+        Err(e) => {
+            eprintln!("[login] 单号重登失败 ({username}): {e}");
+            json_err_kind(request, &e)
+        }
     }
 }
 

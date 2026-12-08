@@ -56,17 +56,81 @@ pub struct Platform {
     pub name: String,
     /// 厂商（`Qualcomm`），只用于打印。
     pub vendor: String,
+    /// 该芯片常见搭载的 Android 大版本号（如 `14` / `15`）。
+    pub os_version: String,
+    /// 该芯片主流上市年份（用于对齐合理安装时间窗）。
+    pub release_year: u16,
 }
 
 #[derive(Debug, Clone)]
-/// 一款机型。
+/// 一款内置主流机型档案。
 pub struct Model {
     /// 平台代号（`kalama`），再查 `Platform`
     pub platform: String,
     /// 品牌（`Xiaomi`），只用于打印。
     pub brand: String,
+    /// 常见营销名（如 `Xiaomi 14`）。
+    pub name: String,
+    /// 常见 Android 大版本号（如 `14`）。
+    pub os_version: String,
+    /// 物理分辨率（如 `1200x2670`）。
+    pub physic_pixel: String,
+    /// 逻辑分辨率（如 `400x890`）。
+    pub logic_pixel: String,
+    /// 上市年份（如 `2024`）。
+    pub release_year: u16,
     /// 出处。空字符串视为「不可信」，`resolve` 不会用它
     pub src: String,
+}
+
+/// 绑定机型后联动解析出的整套硬件画像。
+#[derive(Debug, Clone)]
+pub struct ResolvedDeviceSpec {
+    /// 实际发出的 `cpuModel`（如 `SM8650`，未命中时为 `arm64-v8a`）。
+    pub cpu_model: String,
+    /// 实际发出的 `deviceName`（真实 `Build.MODEL` 或默认 `Android Device`）。
+    pub device_name: String,
+    /// 实际发出的 `osVersion`（如 `14` / `15`）。
+    pub os_version: String,
+    /// 实际发出的 `physicPixel`（如 `1200x2670`）。
+    pub physic_pixel: String,
+    /// 实际发出的 `logicPixel`（如 `400x890`）。
+    pub logic_pixel: String,
+    /// 机型上市年份（用于合理化 `appInstallTime`）。
+    pub release_year: u16,
+    /// 是否仍处于 `arm64-v8a` ABI 兜底态。
+    pub abi_fallback: bool,
+    /// 是否命中了内置主流真机档案。
+    pub curated: bool,
+    /// 品牌名（供前端展示）。
+    pub brand: String,
+    /// 营销名（供前端展示）。
+    pub marketing_name: String,
+}
+
+/// 供前端展示与一键绑定的主流真机预设条目。
+#[derive(Debug, Clone)]
+pub struct CuratedModel {
+    /// 机型 code（`ro.product.model`，如 `23127PN0CC`）。
+    pub model: String,
+    /// 品牌（如 `Xiaomi`）。
+    pub brand: String,
+    /// 营销名（如 `Xiaomi 14`）。
+    pub name: String,
+    /// 芯片平台代号（如 `pineapple`）。
+    pub platform: String,
+    /// 实际 `cpuModel`（如 `SM8650`）。
+    pub soc: String,
+    /// 芯片中文名（如 `骁龙 8 Gen 3`）。
+    pub soc_name: String,
+    /// 系统版本（如 `14`）。
+    pub os_version: String,
+    /// 物理分辨率（如 `1200x2670`）。
+    pub physic_pixel: String,
+    /// 逻辑分辨率（如 `400x890`）。
+    pub logic_pixel: String,
+    /// 上市年份。
+    pub release_year: u16,
 }
 
 #[derive(Debug, Default)]
@@ -125,7 +189,7 @@ pub fn catalog() -> &'static BTreeMap<String, CatalogEntry> {
     })
 }
 
-/// 在官方目录里按关键词搜：model code 前缀优先，其次营销名/品牌包含。
+/// 在内置主流档案与官方目录里按关键词搜：内置主流真机与 model code 前缀优先，其次营销名/品牌包含。
 ///
 /// 返回 `(model_code, 条目)`，最多 `limit` 条。给 Web 的机型选择框用。
 #[must_use]
@@ -136,7 +200,33 @@ pub fn search_catalog(q: &str, limit: usize) -> Vec<(String, CatalogEntry)> {
     }
     let mut exact = Vec::new();
     let mut fuzzy = Vec::new();
+    // 先搜内置主流真机（含华为等非 GMS 机型），命中体验更好
+    for (code, m) in &table().models {
+        let code_l = code.to_lowercase();
+        let entry = CatalogEntry {
+            codename: catalog()
+                .get(code)
+                .map_or_else(|| m.platform.clone(), |e| e.codename.clone()),
+            name: if m.name.is_empty() {
+                code.clone()
+            } else {
+                m.name.clone()
+            },
+            brand: m.brand.clone(),
+        };
+        if code_l.starts_with(&q) {
+            exact.push((code.clone(), entry));
+        } else if entry.name.to_lowercase().contains(&q)
+            || entry.brand.to_lowercase().contains(&q)
+            || m.platform.to_lowercase().contains(&q)
+        {
+            fuzzy.push((code.clone(), entry));
+        }
+    }
     for (code, e) in catalog() {
+        if table().models.contains_key(code) {
+            continue;
+        }
         let code_l = code.to_lowercase();
         if code_l.starts_with(&q) {
             exact.push((code.clone(), e.clone()));
@@ -281,6 +371,16 @@ fn parse_table(raw: &str) -> Table {
                         .and_then(|x| x.as_str())
                         .unwrap_or("")
                         .to_string(),
+                    os_version: val
+                        .get("osVersion")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("13")
+                        .to_string(),
+                    release_year: val
+                        .get("releaseYear")
+                        .and_then(Value::as_u64)
+                        .and_then(|y| u16::try_from(y).ok())
+                        .unwrap_or(2023),
                 },
             );
         }
@@ -299,6 +399,31 @@ fn parse_table(raw: &str) -> Table {
                         .and_then(|x| x.as_str())
                         .unwrap_or("")
                         .to_string(),
+                    name: val
+                        .get("name")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    os_version: val
+                        .get("osVersion")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    physic_pixel: val
+                        .get("physicPixel")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    logic_pixel: val
+                        .get("logicPixel")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    release_year: val
+                        .get("releaseYear")
+                        .and_then(Value::as_u64)
+                        .and_then(|y| u16::try_from(y).ok())
+                        .unwrap_or(0),
                     src: val
                         .get("src")
                         .and_then(|x| x.as_str())
@@ -426,6 +551,207 @@ pub fn soc_for_model(model: &str) -> Option<String> {
 #[must_use]
 pub fn soc_for_platform(platform: &str) -> Option<&'static str> {
     table().platforms.get(platform).map(|p| p.soc.as_str())
+}
+
+/// 列出全部内置主流真机档案（按年份降序、品牌与营销名升序）。
+#[must_use]
+pub fn curated_models() -> Vec<CuratedModel> {
+    let t = table();
+    let mut out = Vec::with_capacity(t.models.len());
+    for (code, m) in &t.models {
+        let Some(p) = t.platforms.get(&m.platform) else {
+            continue;
+        };
+        let os_version = if m.os_version.is_empty() {
+            p.os_version.clone()
+        } else {
+            m.os_version.clone()
+        };
+        let release_year = if m.release_year > 0 {
+            m.release_year
+        } else {
+            p.release_year
+        };
+        out.push(CuratedModel {
+            model: code.clone(),
+            brand: m.brand.clone(),
+            name: if m.name.is_empty() {
+                code.clone()
+            } else {
+                m.name.clone()
+            },
+            platform: m.platform.clone(),
+            soc: p.soc.clone(),
+            soc_name: p.name.clone(),
+            os_version,
+            physic_pixel: if m.physic_pixel.is_empty() {
+                "1080x2400".into()
+            } else {
+                m.physic_pixel.clone()
+            },
+            logic_pixel: if m.logic_pixel.is_empty() {
+                "393x873".into()
+            } else {
+                m.logic_pixel.clone()
+            },
+            release_year,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.release_year
+            .cmp(&a.release_year)
+            .then_with(|| a.brand.to_lowercase().cmp(&b.brand.to_lowercase()))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    out
+}
+
+/// 按账号 `scope` 与随机盐 `salt` 从内置主流真机中挑选一台不与 `exclude` 撞车的真实机型。
+#[must_use]
+pub fn pick_auto_model(scope: &str, salt: u64, exclude: &[String]) -> Option<String> {
+    use sha2::{Digest, Sha256};
+
+    let all = curated_models();
+    if all.is_empty() {
+        return None;
+    }
+    let fresh: Vec<&CuratedModel> = all
+        .iter()
+        .filter(|m| !exclude.iter().any(|x| x.eq_ignore_ascii_case(&m.model)))
+        .collect();
+    let pool: Vec<&CuratedModel> = if fresh.is_empty() {
+        all.iter().collect()
+    } else {
+        fresh
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(scope.as_bytes());
+    hasher.update(b":");
+    hasher.update(salt.to_le_bytes());
+    let digest = hasher.finalize();
+    let idx_raw = u64::from_le_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ]);
+    let idx = usize::try_from(idx_raw % (pool.len() as u64)).unwrap_or(0);
+    Some(pool[idx].model.clone())
+}
+
+/// 根据配置的机型 code（或平台代号）联动解析整套硬件画像。
+///
+/// - 未设机型：严格维持历史默认值（`arm64-v8a` / `Android Device` / `13` / `1080x2400`），不破坏存量行为；
+/// - 命中内置主流真机：同步联动 `cpuModel`、`deviceName`（真实 `Build.MODEL`）、`osVersion`、
+///   `physicPixel`、`logicPixel` 与 `releaseYear`；
+/// - 仅命中用户级映射或官方目录：仍发送真实 `deviceName`，并按芯片平台年代联动 `osVersion` 与 `releaseYear`；
+/// - 直接填平台代号（如 `kalama`）：联动 `cpuModel` / `osVersion` / `releaseYear`，不把平台名误发为 `deviceName`。
+#[must_use]
+pub fn resolve_device_spec(model: Option<&str>) -> ResolvedDeviceSpec {
+    let default_spec = || ResolvedDeviceSpec {
+        cpu_model: ABI_FALLBACK.to_string(),
+        device_name: "Android Device".to_string(),
+        os_version: "13".to_string(),
+        physic_pixel: "1080x2400".to_string(),
+        logic_pixel: "393x873".to_string(),
+        release_year: 2023,
+        abi_fallback: true,
+        curated: false,
+        brand: String::new(),
+        marketing_name: String::new(),
+    };
+
+    let Some(raw) = model.map(str::trim).filter(|m| !m.is_empty()) else {
+        return default_spec();
+    };
+    let t = table();
+
+    // 1. 优先检查用户级覆盖层（若同时命中内置表，保留内置表的分辨率与营销名，仅替换平台）
+    let user_plat = user_models().get(raw).cloned();
+    if let Some(m) = t.models.get(raw) {
+        let plat_key = user_plat.as_deref().unwrap_or(m.platform.as_str());
+        if let Some(p) = t.platforms.get(plat_key) {
+            return ResolvedDeviceSpec {
+                cpu_model: p.soc.clone(),
+                device_name: raw.to_string(),
+                os_version: if m.os_version.is_empty() {
+                    p.os_version.clone()
+                } else {
+                    m.os_version.clone()
+                },
+                physic_pixel: if m.physic_pixel.is_empty() {
+                    "1080x2400".into()
+                } else {
+                    m.physic_pixel.clone()
+                },
+                logic_pixel: if m.logic_pixel.is_empty() {
+                    "393x873".into()
+                } else {
+                    m.logic_pixel.clone()
+                },
+                release_year: if m.release_year > 0 {
+                    m.release_year
+                } else {
+                    p.release_year
+                },
+                abi_fallback: false,
+                curated: true,
+                brand: m.brand.clone(),
+                marketing_name: if m.name.is_empty() {
+                    raw.to_string()
+                } else {
+                    m.name.clone()
+                },
+            };
+        }
+    }
+
+    // 2. 用户级自定义机型 → 平台映射
+    if let Some(plat_key) = user_plat
+        && let Some(p) = t.platforms.get(&plat_key)
+    {
+        let cat = catalog_lookup(raw);
+        return ResolvedDeviceSpec {
+            cpu_model: p.soc.clone(),
+            device_name: raw.to_string(),
+            os_version: p.os_version.clone(),
+            physic_pixel: "1080x2400".into(),
+            logic_pixel: "393x873".into(),
+            release_year: p.release_year,
+            abi_fallback: false,
+            curated: false,
+            brand: cat.map_or_else(String::new, |c| c.brand.clone()),
+            marketing_name: cat.map_or_else(|| raw.to_string(), |c| c.name.clone()),
+        };
+    }
+
+    // 3. 直接填了平台代号（如 kalama / pineapple / sun）
+    if let Some(p) = t.platforms.get(raw) {
+        return ResolvedDeviceSpec {
+            cpu_model: p.soc.clone(),
+            device_name: "Android Device".into(),
+            os_version: p.os_version.clone(),
+            physic_pixel: "1080x2400".into(),
+            logic_pixel: "393x873".into(),
+            release_year: p.release_year,
+            abi_fallback: false,
+            curated: false,
+            brand: p.vendor.clone(),
+            marketing_name: p.name.clone(),
+        };
+    }
+
+    // 4. 仅在官方目录里（或手填型号），尚未绑定芯片平台：发真实 deviceName 但标出 ABI 兜底
+    let cat = catalog_lookup(raw);
+    ResolvedDeviceSpec {
+        cpu_model: ABI_FALLBACK.to_string(),
+        device_name: raw.to_string(),
+        os_version: "13".into(),
+        physic_pixel: "1080x2400".into(),
+        logic_pixel: "393x873".into(),
+        release_year: 2023,
+        abi_fallback: true,
+        curated: false,
+        brand: cat.map_or_else(String::new, |c| c.brand.clone()),
+        marketing_name: cat.map_or_else(|| raw.to_string(), |c| c.name.clone()),
+    }
 }
 
 /// 实际发出去的 `cpuModel`：
@@ -592,14 +918,50 @@ mod tests {
     /// 目录只用来认设备，不能反过来推 SoC。
     #[test]
     fn catalog_does_not_imply_soc() {
-        // 目录里有这台机器，但 models 层（带出处的 SoC）还是空的
-        assert!(catalog_lookup("2211133C").is_some());
+        // 2013022（早期红米）在官方目录里，但未收录进内置 models 表，仍退回 ABI
+        assert!(catalog_lookup("2013022").is_some());
         assert_eq!(
-            soc_for_model("2211133C"),
+            soc_for_model("2013022"),
             None,
-            "目录里没有平台映射，仍给 ABI"
+            "未收录进 models 表的目录条目仍给 ABI"
         );
         assert_eq!(soc_for_model("fuxi"), None, "目录不含 codename 映射");
+    }
+
+    /// 内置主流真机档案必须联动完整的 SoC / 系统版本 / 分辨率 / 上市年份。
+    #[test]
+    fn curated_models_resolve_full_hardware_profile() {
+        assert!(curated_models().len() >= 30, "应内置足够多的主流国行真机");
+        let mi15 = resolve_device_spec(Some("24129PN74C"));
+        assert!(!mi15.abi_fallback);
+        assert!(mi15.curated);
+        assert_eq!(mi15.cpu_model, "SM8750");
+        assert_eq!(mi15.device_name, "24129PN74C");
+        assert_eq!(mi15.os_version, "15");
+        assert_eq!(mi15.physic_pixel, "1200x2670");
+        assert_eq!(mi15.logic_pixel, "400x890");
+        assert_eq!(mi15.release_year, 2025);
+
+        let unconfigured = resolve_device_spec(None);
+        assert!(unconfigured.abi_fallback);
+        assert_eq!(unconfigured.cpu_model, ABI_FALLBACK);
+        assert_eq!(unconfigured.device_name, "Android Device");
+    }
+
+    /// 自动挑机必须避开已占用机型，多号不撞机。
+    #[test]
+    fn pick_auto_model_avoids_excluded_and_collisions() {
+        let mut taken = Vec::new();
+        for i in 0..15 {
+            let scope = format!("acc_{i}");
+            let chosen = pick_auto_model(&scope, 12345, &taken).expect("应挑出机型");
+            assert!(
+                !taken.contains(&chosen),
+                "第 {i} 个账号撞机了：{chosen}"
+            );
+            assert!(soc_for_model(&chosen).is_some(), "挑出的机型必须带真实 SoC");
+            taken.push(chosen);
+        }
     }
 
     #[test]

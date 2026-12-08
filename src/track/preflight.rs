@@ -138,6 +138,16 @@ impl Report {
         format!("{f} 致命 / {w} 警告 / {i} 提示")
     }
 
+    /// 追加一条致命问题（阻断提交）。
+    pub fn push_fatal(&mut self, code: &'static str, message: impl Into<String>) {
+        self.issues.push(Issue::fatal(code, message));
+    }
+
+    /// 追加一条警告问题（提醒人工确认）。
+    pub fn push_warn(&mut self, code: &'static str, message: impl Into<String>) {
+        self.issues.push(Issue::warn(code, message));
+    }
+
     /// 逐行文本，供日志或界面展示。
     #[must_use]
     pub fn lines(&self) -> Vec<String> {

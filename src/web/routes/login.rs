@@ -72,8 +72,12 @@ pub(crate) fn handle_login(
             json_ok(request, json!(profile))
         }
         Ok(LoginOutcome::NeedCaptcha { uuid, message }) => {
+            eprintln!("[login] 登录需要二次验证 ({username}): {message} (uuid={uuid})");
             json_err(request, &format!("{message}（uuid={uuid}）"))
         }
-        Err(e) => json_err_kind(request, &e),
+        Err(e) => {
+            eprintln!("[login] 登录失败 ({username}): {e}");
+            json_err_kind(request, &e)
+        }
     }
 }

@@ -6,6 +6,7 @@ import type {
   BackupImportResponse,
   BatchResponse,
   CheatResponse,
+  DeviceAutoResponse,
   DeviceResponse,
   EgressIpResponse,
   FenceItem,
@@ -268,6 +269,11 @@ export const api = {
     apiFetch<Record<string, unknown>>('/api/device', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+  autoDevice: (payload?: { all?: boolean; onlyUnbound?: boolean }) =>
+    apiFetch<DeviceAutoResponse>('/api/device/auto', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
     }),
 
   egressIp: () => apiFetch<EgressIpResponse>('/api/egress-ip', { cache: 'no-store' }),

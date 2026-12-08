@@ -21,6 +21,9 @@ export interface LeafletMapProps {
   onMapClick?: (lat: number, lng: number) => void;
 }
 
+// 默认中心点：GCJ-02 (纬度 34.220931, 经度 117.201678)
+const DEFAULT_MAP_CENTER: CoordLatLng = [34.220931, 117.201678];
+
 export function LeafletMap({
   className,
   heightClass = 'h-[420px]',
@@ -52,8 +55,8 @@ export function LeafletMap({
     if (!containerRef.current || !L || mapRef.current) return;
 
     const map = L.map(containerRef.current, {
-      center: [30.67, 104.06],
-      zoom: 15,
+      center: startAnchor ?? DEFAULT_MAP_CENTER,
+      zoom: 16,
       zoomControl: true,
     });
 

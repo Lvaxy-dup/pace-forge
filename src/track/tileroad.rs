@@ -1017,13 +1017,16 @@ pub fn route_through_ex(
     // 1546m），一段走不满就接着走下一段，每段都避开已经走过的边。
     let all_zones: HashSet<usize> = zones.iter().flatten().copied().collect();
     let mut total: f64 = path_len(g, &path);
+    // 给目标留出 3.5%（40~100m）余量，吸收后续 soften 与 5 秒等时间采样的弦长缩短，
+    // 避免 2.0km 目标最终落在 1.9x km 导致记分跑未达标。
+    let target_m = want_m + (want_m * 0.035).clamp(40.0, 100.0);
     let mut hops = 0;
     let end_zone: HashSet<usize> = if fix_end {
         zones.last().cloned().unwrap_or_default()
     } else {
         HashSet::new()
     };
-    while total < want_m - 150.0 && hops < 5 {
+    while total < target_m - 40.0 && hops < 6 {
         hops += 1;
         #[expect(
             clippy::unwrap_used,
@@ -1031,7 +1034,7 @@ pub fn route_through_ex(
         )]
         let last = *path.last().unwrap();
         let de = dijkstra_all(g, last);
-        let need = want_m - total;
+        let need = target_m - total;
         let mut pick: Option<(f64, usize)> = None;
         for (m, &d) in de.iter().enumerate() {
             // 延伸段不许经过任何一个打卡点，否则那批点会被二次标记
@@ -1094,19 +1097,18 @@ pub fn route_through_ex(
         }
     }
 
-    // 还差一截就从终点原路折返。折返只重复缺口的一半，重复率大约是
-    // 缺口的 1/4，比按圈重复整圈好得多。
-    if total < want_m && !fix_end {
-        let need = want_m - total;
+    // 还差一截就从终点原路折返补足到 target_m（单程回退只增加 acc，之前写 need/2 只补了一半）。
+    if total < target_m && !fix_end {
+        let need = target_m - total;
         let mut acc = 0.0;
         let mut cut = path.len().saturating_sub(1);
         for i in (0..path.len().saturating_sub(1)).rev() {
             let d = crate::track::geo::distance(g.nodes[path[i]], g.nodes[path[i + 1]]);
-            if acc + d > need / 2.0 {
-                break;
-            }
             acc += d;
             cut = i;
+            if acc >= need {
+                break;
+            }
         }
         let back: Vec<usize> = path[cut..].iter().rev().copied().collect();
         path.extend(back.into_iter().skip(1));

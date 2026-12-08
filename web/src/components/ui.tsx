@@ -198,18 +198,24 @@ const ToastContext = createContext<ToastCtx | null>(null);
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [items, setItems] = useState<ToastItem[]>([]);
 
+  const dismiss = useCallback((id: number) => {
+    setItems((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
   const push = useCallback((message: string, tone: ToastTone = 'info') => {
     const id = Date.now() + Math.random();
     setItems((prev) => [...prev.slice(-4), { id, tone, message }]);
+    // 错误/警告停留更久（8s），避免长报错文案（如 10121 锁号说明）来不及看完
+    const ttl = tone === 'error' ? 8500 : tone === 'warn' ? 6000 : 3800;
     window.setTimeout(() => {
       setItems((prev) => prev.filter((item) => item.id !== id));
-    }, 3800);
+    }, ttl);
   }, []);
 
   return (
     <ToastContext.Provider value={{ push }}>
       {children}
-      <div className="pointer-events-none fixed right-4 bottom-4 z-[60] flex max-w-sm flex-col gap-2">
+      <div className="pointer-events-none fixed right-4 bottom-4 z-[60] flex max-w-md flex-col gap-2">
         {items.map((item) => {
           const Icon =
             item.tone === 'success'
@@ -234,7 +240,15 @@ export function ToastProvider({ children }: { children: ReactNode }) {
               )}
             >
               <Icon className="mt-0.5 size-4 shrink-0" />
-              <span className="leading-relaxed whitespace-pre-wrap">{item.message}</span>
+              <span className="flex-1 leading-relaxed whitespace-pre-wrap">{item.message}</span>
+              <button
+                type="button"
+                onClick={() => dismiss(item.id)}
+                className="ml-1 shrink-0 cursor-pointer opacity-60 hover:opacity-100"
+                aria-label="关闭提示"
+              >
+                <X className="size-3.5" />
+              </button>
             </div>
           );
         })}

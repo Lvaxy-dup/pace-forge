@@ -79,21 +79,36 @@ fn has_num(obj: &Map<String, Value>, k: &str) -> bool {
 
 /// 距离统一成**米**。
 ///
-/// 服务端有的版本给米、有的接口给公里（2 还是 2000），单看数字分不清。
-/// 判据取 200：跑步记录最短 0.5 km = 500 m，任何小于 200 的正数都不可能是米。
-fn to_meters(n: f64) -> f64 {
-    if n > 0.0 && n < 200.0 { n * 1000.0 } else { n }
+/// 服务端有的版本给米、有的接口给公里（2.5 还是 2500）。
+/// 过去简单用 `< 200` 判公里，会把 191 米的自由跑/短跑误乘 1000 变成 191.00 km。
+/// 改用两道物理判据：
+/// 1. 校园跑不可能一次跑 ≥ 50 km，≥ 50 一律已经是米；
+/// 2. 若有耗时 `time_sec`，按公里折算速度超过 12 m/s（超越短跑极限）时，
+///    该数字不可能是公里，必然已经是米（如 35 m / 25 s、191 m / 102 s）。
+fn to_meters(n: f64, time_sec: Option<f64>) -> f64 {
+    if n <= 0.0 || n >= 50.0 {
+        return n;
+    }
+    if let Some(t) = time_sec
+        && t > 0.0
+        && (n * 1000.0) / t > 12.0
+    {
+        return n;
+    }
+    n * 1000.0
 }
 
 /// 给一条记录补上统一字段，原始字段原样保留。
 pub fn normalize_record(r: &mut Value) {
     let Some(obj) = r.as_object() else { return };
     let mut add: Vec<(String, Value)> = Vec::new();
+    let total_time_sec = pick_num(obj, TIME_ALIASES);
+    let valid_time_sec = pick_num(obj, VALID_TIME_ALIASES).or(total_time_sec);
 
     if !has_num(obj, "totalDistance")
         && let Some(d) = pick_num(obj, DIST_ALIASES)
     {
-        let m = to_meters(d);
+        let m = to_meters(d, total_time_sec);
         add.push((
             "totalDistance".into(),
             json!(crate::number::round_to_i64(m).unwrap_or(0)),
@@ -108,7 +123,7 @@ pub fn normalize_record(r: &mut Value) {
     {
         add.push((
             "validDistance".into(),
-            json!(crate::number::round_to_i64(to_meters(d)).unwrap_or(0)),
+            json!(crate::number::round_to_i64(to_meters(d, valid_time_sec)).unwrap_or(0)),
         ));
     }
     if !has_num(obj, "totalTime")
@@ -411,5 +426,27 @@ mod tests {
         let mut r = json!({"complete": false});
         normalize_record(&mut r);
         assert_eq!(r["completed"], json!(false));
+    }
+
+    #[test]
+    fn short_meter_run_is_not_multiplied_to_km() {
+        // 实测自由跑/户外跑 191 米（totalDis=191, totalTime=102）绝不能误乘成 191.00 km
+        let mut r = json!({
+            "rrid": 1_388_162_029i64,
+            "sportType": 6,
+            "totalDis": 191.0,
+            "validDis": 191.0,
+            "totalTime": 102
+        });
+        normalize_record(&mut r);
+        assert_eq!(r["totalDistance"], json!(191));
+        assert_eq!(r["validDistance"], json!(191));
+        assert_eq!(r["distanceKm"], json!(0.19));
+
+        // 极短中断记录（35 米 / 25 秒）：若当公里则配速 1400 m/s，靠物理速度判据保住米单位
+        let mut short = json!({"totalDis": 35.0, "totalTime": 25});
+        normalize_record(&mut short);
+        assert_eq!(short["totalDistance"], json!(35));
+        assert_eq!(short["distanceKm"], json!(0.04));
     }
 }

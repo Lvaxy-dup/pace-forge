@@ -41,21 +41,25 @@ use serde_json::{Value, json};
 /// 主体配速 / 平均配速换算系数：`(1 - 0.155) / (1 - 0.011) ≈ 0.8544`。
 const BODY_PACE_FACTOR: f64 = (1.0 - STARTUP_RATIO) / (1.0 - REAL_DEVICE_STARTUP_DIST_RATIO);
 
-/// 5 秒等时间采样 + 起步压缩 + 弯道弦长折损的典型实测里程保留比例（约 90%）。
-const CHORD_RETENTION: f64 = 0.90;
+/// 5 秒等时间采样 + 起步压缩 + 弯道弦长折损的实测里程保留比例（规划阶段已含 +3.5%~4% 余量）。
+const CHORD_RETENTION: f64 = 0.98;
+
+/// 轨迹实测长度相对目标距离的典型上浮系数（规划余量 + 绕行摆动约 +5%），
+/// 用于在步幅上界侧留足安全余量，防止实测略长把步幅推过 1.03m 触发 `STRIDE_OUT`。
+const OVERSHOOT_FACTOR: f64 = 1.05;
 
 /// 前端自然浮动上界（km）：`+0.04 ~ +0.22 km`。
 const NATURAL_JITTER_MAX_KM: f64 = 0.22;
 
-/// 生物力学步幅零警告上界（m）：低于 `preflight` 的 `1.03 m`，预留随机种子抖动余量。
-const MAX_CLEAN_STRIDE_M: f64 = 1.020;
+/// 生物力学步幅零警告上界（m）：低于 `preflight` 的 `1.03 m`，为疲劳与 OU 步频波动留足余量。
+const MAX_CLEAN_STRIDE_M: f64 = 1.012;
 
 /// 生物力学步幅零警告下界（m）：高于 `preflight` 的 `0.40 m`。
 const MIN_CLEAN_STRIDE_M: f64 = 0.48;
 
-/// 跑步区理想慢跑名义锚点（分/km ≈ 6'48"/km；计入 ~10% 弦长折损后实测约 7'33"/km，
-/// 主体约 6'27"/km，步幅约 0.93~1.00 m，在直道与绕圈两种几何下均零警告）。
-const IDEAL_RUN_PACE: f64 = 6.80;
+/// 跑步区理想慢跑名义锚点（分/km ≈ 7'42"/km；实测 0.98×~1.05× 下步幅均稳在 0.98~1.02 m，
+/// 主体配速约 6'35"/km，在直道、路网与绕圈几何下均零 `STRIDE_OUT` / `PACE_OUT_BODY` 警告）。
+const IDEAL_RUN_PACE: f64 = 7.70;
 
 /// 慢走跑区理想锚点（当学校仅允许 >8.5 分/km 慢配速时使用）。
 const IDEAL_SLOW_PACE: f64 = 8.95;
@@ -169,16 +173,20 @@ fn fmt_pace(min_per_km: f64) -> String {
 }
 
 fn is_biomech_clean(nominal_pace: f64, step_lo: i64, step_hi: i64) -> bool {
-    let check_pace = |p: f64, stride_cap: f64| -> bool {
+    let check_pace = |p: f64, fatigue: f64, stride_cap: f64| -> bool {
         let v = 1000.0 / (p * 60.0);
-        let g = gait(v, 0.0);
+        let g = gait(v, fatigue);
         let stride_ok = (MIN_CLEAN_STRIDE_M..=stride_cap).contains(&g.stride);
         let cad_lo = (step_lo as f64 + 12.0).min(step_hi as f64);
         let cad_hi = (step_hi as f64 - 12.0).max(step_lo as f64);
         stride_ok && g.cadence >= cad_lo && g.cadence <= cad_hi
     };
-    let effective_pace = nominal_pace / CHORD_RETENTION;
-    check_pace(effective_pace, MAX_CLEAN_STRIDE_M) && check_pace(nominal_pace, 1.035)
+    // 同时守住实测略短（0.98×）与实测略长（1.05× + 疲劳衰减）两端，避免 STRIDE_OUT
+    let slow_pace = nominal_pace / CHORD_RETENTION;
+    let fast_pace = nominal_pace / OVERSHOOT_FACTOR;
+    check_pace(slow_pace, 0.0, MAX_CLEAN_STRIDE_M)
+        && check_pace(nominal_pace, 0.15, MAX_CLEAN_STRIDE_M)
+        && check_pace(fast_pace, 0.20, 1.022)
 }
 
 /// 将有序采样点按相邻间隔 `<= 0.11` 切分成连续区间，并返回距离目标锚点最近的那个区间。
@@ -344,8 +352,11 @@ pub(crate) fn solve_start_time(
     }
 }
 
+/// 单条历史记录详情中提取出的 `(海拔区间, 锚点坐标)`。
+type DetailAltAndAnchor = (Option<(i64, i64)>, Option<(f64, f64)>);
+
 /// 从单条历史记录详情中提取有效海拔区间 `(min, max)` 与首点 GCJ-02 坐标。
-fn extract_detail_alt_and_anchor(detail: &Value) -> (Option<(i64, i64)>, Option<(f64, f64)>) {
+fn extract_detail_alt_and_anchor(detail: &Value) -> DetailAltAndAnchor {
     let raw_points = detail
         .get("allLocJson")
         .or_else(|| detail.get("points"))
@@ -419,11 +430,11 @@ fn extract_detail_alt_and_anchor(detail: &Value) -> (Option<(i64, i64)>, Option<
         let mut lo = crate::number::round_to_i64(p10 - 2.0).unwrap_or(40);
         let mut hi = crate::number::round_to_i64(p90 + 2.0).unwrap_or(56);
         if hi - lo < 8 {
-            let mid = (lo + hi) / 2;
+            let mid = i64::midpoint(lo, hi);
             lo = mid - 5;
             hi = mid + 5;
         } else if hi - lo > 30 {
-            let mid = (lo + hi) / 2;
+            let mid = i64::midpoint(lo, hi);
             lo = mid - 12;
             hi = mid + 12;
         }
@@ -463,9 +474,9 @@ pub(crate) fn solve_recommendation(
         (lo, hi)
     });
 
-    // 2. 计算安全里程区间（计入 5 秒采样约 10% 的弦长折损，防止实测里程跌破学校下限）
+    // 2. 计算安全里程区间（留足 +80m 安全余量并计入 0.98× 采样折损，防止实测里程跌破学校下限）
     let min_rule_km = min_dist_m as f64 / 1000.0;
-    let raw_safe_min_km = ceil_tenth((min_dist_m as f64 + 120.0) / (1000.0 * CHORD_RETENTION));
+    let raw_safe_min_km = ceil_tenth((min_dist_m as f64 + 80.0) / (1000.0 * CHORD_RETENTION));
     let max_safe_km = if daily_cap_m > 0 {
         let cap_km = daily_cap_m as f64 / 1000.0;
         floor_tenth((cap_km - NATURAL_JITTER_MAX_KM).max(min_rule_km))
@@ -614,7 +625,7 @@ pub(crate) fn solve_recommendation(
 
     // 7. 起跑时刻与道次智能调配
     let start_time = solve_start_time(now_ms, tz_offset_sec, history);
-    let lane = ((now_ms.unsigned_abs() / 60_000) % 4 + 1) as i64;
+    let lane = ((now_ms.unsigned_abs() / 60_000) % 4 + 1).cast_signed();
     let suggest_reverse = history.count >= 2;
 
     // 8. 计算推荐区间的预期物理指标（计入约 10% 折损的实测口径，与自检报告一致）
@@ -951,11 +962,11 @@ mod tests {
             DAYTIME_MS,
             TZ_CST,
         );
-        assert_eq!(rec.distance_km, 1.8);
+        assert_eq!(rec.distance_km, 1.7);
         assert!(!rec.stride_relaxed);
-        assert!(rec.pace_min >= 6.4 && rec.pace_max <= 7.5);
+        assert!(rec.pace_min >= 7.4 && rec.pace_max <= 8.1);
         assert!(rec.pace_max > rec.pace_min);
-        assert!(rec.expected_stride_m <= 1.03);
+        assert!(rec.expected_stride_m <= 1.012);
         assert!(rec.expected_body_pace_sec > 300);
         assert_eq!((rec.alt_min, rec.alt_max), (32, 48));
         assert_eq!(rec.alt_source, "geo");
@@ -1000,7 +1011,7 @@ mod tests {
             DAYTIME_MS,
             TZ_CST,
         );
-        assert_eq!(bumped.distance_km, 1.8);
+        assert_eq!(bumped.distance_km, 1.7);
     }
 
     #[test]
