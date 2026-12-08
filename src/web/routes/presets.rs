@@ -116,8 +116,13 @@ fn validate_preset(p: &mut RoutePreset) -> Result<(), Error> {
     if !matches!(p.sport_type, 1 | 4) {
         return Err(ErrorKind::client("跑法只支持 1（记分跑）或 4（户外跑）".into()));
     }
-    if !matches!(p.mode.as_str(), "free" | "stadium" | "draw") {
-        return Err(ErrorKind::client("路线模式只支持 free / stadium / draw".into()));
+    if !matches!(
+        p.mode.as_str(),
+        "free" | "stadium" | "stadium_spatial" | "draw"
+    ) {
+        return Err(ErrorKind::client(
+            "路线模式只支持 free / stadium / stadium_spatial / draw".into(),
+        ));
     }
     if p.custom_path.len() > MAX_CUSTOM_POINTS {
         return Err(ErrorKind::client(format!(

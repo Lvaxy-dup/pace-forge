@@ -102,7 +102,7 @@ const RUN_STUDIO_DRAFT_KEY = 'pace_forge_run_studio_draft_v1';
 
 interface RunStudioDraft {
   sportType: '1' | '4';
-  routeMode: 'free' | 'stadium' | 'draw';
+  routeMode: 'free' | 'stadium' | 'stadium_spatial' | 'draw';
   lane: string;
   distance: string;
   paceMin: string;
@@ -169,8 +169,12 @@ export function RunStudioPage() {
 
   // 核心表单参数（切换页面自动从 sessionStorage 恢复；关闭页面自动清除）
   const [sportType, setSportType] = useState<'1' | '4'>(initialDraft.sportType === '4' ? '4' : '1');
-  const [routeMode, setRouteMode] = useState<'free' | 'stadium' | 'draw'>(
-    initialDraft.routeMode === 'stadium' || initialDraft.routeMode === 'draw' ? initialDraft.routeMode : 'free',
+  const [routeMode, setRouteMode] = useState<'free' | 'stadium' | 'stadium_spatial' | 'draw'>(
+    initialDraft.routeMode === 'stadium' ||
+      initialDraft.routeMode === 'stadium_spatial' ||
+      initialDraft.routeMode === 'draw'
+      ? initialDraft.routeMode
+      : 'free',
   );
   const [lane, setLane] = useState(initialDraft.lane ?? '1');
   const [distance, setDistance] = useState(initialDraft.distance ?? '2.0');
@@ -947,7 +951,15 @@ export function RunStudioPage() {
             <option value="">选择常用方案（共 {presets.length} 条）</option>
             {presets.map((p) => (
               <option key={p.id} value={p.id}>
-                {p.name} · {p.distance}km ({p.mode === 'draw' ? '手绘' : p.mode === 'stadium' ? '操场' : '规划'})
+                {p.name} · {p.distance}km (
+                {p.mode === 'draw'
+                  ? '手绘'
+                  : p.mode === 'stadium_spatial'
+                    ? '操场空间环'
+                    : p.mode === 'stadium'
+                      ? '操场'
+                      : '规划'}
+                )
               </option>
             ))}
           </select>
@@ -1009,7 +1021,7 @@ export function RunStudioPage() {
               <select
                 value={routeMode}
                 onChange={(e) => {
-                  const v = e.target.value as 'free' | 'stadium' | 'draw';
+                  const v = e.target.value as 'free' | 'stadium' | 'stadium_spatial' | 'draw';
                   setRouteMode(v);
                   if (v === 'draw') setMapMode('draw');
                   else if (mapMode === 'draw') setMapMode('none');
@@ -1017,11 +1029,33 @@ export function RunStudioPage() {
                 className="h-9 w-full rounded-xl border border-[var(--border)] bg-[var(--subtle)]/50 px-2.5 text-sm text-[var(--ink)]"
               >
                 <option value="free">自动规划（沿路/围栏）</option>
-                <option value="stadium">400m 标准操场绕圈</option>
+                <option value="stadium">操场绕圈（按服务端点位序）</option>
+                <option value="stadium_spatial">操场绕圈 · 空间环序（平滑闭环）</option>
                 <option value="draw">手绘自定义轨迹</option>
               </select>
             </div>
           </div>
+
+          {routeMode === 'stadium_spatial' && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--brand-border)] bg-[var(--brand-soft)]/50 px-3 py-2 text-[11px] text-[var(--brand-text)]">
+              <span>
+                按操场周围物理环序平滑绕圈（忽略锯齿编号序，降低「运动数据有问题」风险；需校园跑且不设自定义终点）。
+              </span>
+              {endAnchor && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEndLatStr('');
+                    setEndLngStr('');
+                    toast.push('已清空自定义终点以启用操场空间环序', 'info');
+                  }}
+                  className="cursor-pointer rounded-md border border-[var(--brand-border)] bg-[var(--surface)] px-2 py-0.5 text-[10px] font-medium hover:opacity-90"
+                >
+                  清空终点
+                </button>
+              )}
+            </div>
+          )}
 
           {/* Distance, Duration / Lane */}
           <div className="grid grid-cols-2 gap-3">

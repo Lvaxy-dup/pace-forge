@@ -420,7 +420,7 @@ export interface RoutePreset {
   id: string;
   name: string;
   sportType: 1 | 4;
-  mode: 'free' | 'stadium' | 'draw';
+  mode: 'free' | 'stadium' | 'stadium_spatial' | 'draw';
   lane: number;
   distance: number;
   paceMin: number;

@@ -1776,6 +1776,166 @@ pub fn snap_checkpoints(pts: &mut [TrackPoint], cps: &[(f64, f64)]) -> SnapRepor
     rep
 }
 
+/// 低于此速度视为站定（与预演 `v < 1.0` 跳过同口径），不参与配速判坏。
+const STATIONARY_SPEED: f64 = 1.0;
+
+/// 在不移动打卡点和时间戳的前提下，均匀分配主体段的采样位置。
+///
+/// 速度剖面、掉点、拐角补位和打卡点吸附叠加后，主体段可能出现成片的
+/// 快慢越界。每两个固定点之间沿已有折线按时间插值，不改变经过路线；
+/// 若越界段没有减少、折线里程变化超过 5% 或低于下限，保持原轨迹。
+///
+/// 返回实际移动的采样点数。
+#[must_use]
+pub fn redistribute_body_samples(
+    pts: &mut [TrackPoint],
+    start_ms: i64,
+    total_sec: i64,
+    fixed: &[usize],
+    target_m: f64,
+    v_floor: f64,
+    v_ceil: f64,
+) -> usize {
+    if pts.len() < 4 || v_floor <= 0.0 || v_ceil <= v_floor {
+        return 0;
+    }
+    let times: Vec<i64> = pts.iter().map(|p| p.time_ms).collect();
+    let startup = startup_point_count(&times, start_ms, total_sec);
+    if startup >= pts.len() - 2 {
+        return 0;
+    }
+    // 与预演同口径的「坏段」计数：站定段（v < 1 m/s）不算坏。
+    let bad_count = |track: &[TrackPoint]| -> usize {
+        track
+            .windows(2)
+            .skip(startup)
+            .filter(|pair| {
+                let dt = (pair[1].time_ms - pair[0].time_ms) as f64 / 1000.0;
+                if dt <= 0.0 {
+                    return true;
+                }
+                let speed =
+                    geo::distance((pair[0].lat, pair[0].lon), (pair[1].lat, pair[1].lon)) / dt;
+                speed >= STATIONARY_SPEED && (speed < v_floor || speed > v_ceil)
+            })
+            .count()
+    };
+    let before_bad = bad_count(pts);
+    if before_bad == 0 {
+        return 0;
+    }
+
+    let path: Vec<(f64, f64)> = pts.iter().map(|p| (p.lat, p.lon)).collect();
+    let mut arc = Vec::with_capacity(path.len());
+    arc.push(0.0);
+    for pair in path.windows(2) {
+        arc.push(arc.last().copied().unwrap_or(0.0) + geo::distance(pair[0], pair[1]));
+    }
+    let mut anchors = vec![startup, pts.len() - 1];
+    anchors.extend(
+        fixed
+            .iter()
+            .copied()
+            .filter(|&i| i >= startup && i < pts.len()),
+    );
+    anchors.sort_unstable();
+    anchors.dedup();
+
+    let mut candidate = pts.to_vec();
+    for pair in anchors.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let span_ms = times[b] - times[a];
+        if span_ms <= 0 || b <= a + 1 {
+            continue;
+        }
+        let span_m = arc[b] - arc[a];
+        for i in a + 1..b {
+            let progress = (times[i] - times[a]) as f64 / span_ms as f64;
+            let (lat, lon) = point_at_arc(&path, &arc, arc[a] + span_m * progress);
+            candidate[i].lat = lat;
+            candidate[i].lon = lon;
+        }
+    }
+    let before_len = arc[arc.len() - 1];
+    if before_len <= 0.0 || target_m <= 0.0 {
+        return 0;
+    }
+    // 原本已经达标的轨迹不能因平滑切角而跌破 target_m（避免跌破学校 minDistance）
+    let floor_len = if before_len >= target_m {
+        (target_m - 0.5).max(target_m * 0.955)
+    } else {
+        target_m * 0.955
+    };
+    let mut selected = None;
+    for alpha in [1.0, 0.875, 0.75, 0.625, 0.5, 0.375, 0.25] {
+        let mut trial = pts.to_vec();
+        for (point, smoothed) in trial.iter_mut().zip(&candidate) {
+            point.lat += (smoothed.lat - point.lat) * alpha;
+            point.lon += (smoothed.lon - point.lon) * alpha;
+        }
+        let trial_len: f64 = trial
+            .windows(2)
+            .map(|pair| geo::distance((pair[0].lat, pair[0].lon), (pair[1].lat, pair[1].lon)))
+            .sum();
+        if trial_len < floor_len
+            || trial_len > target_m * 1.05
+            || (trial_len - before_len).abs() / before_len > 0.05
+            || bad_count(&trial) >= before_bad
+        {
+            continue;
+        }
+        let mut body = 0usize;
+        let mut body_out = 0usize;
+        for pair in trial.windows(2) {
+            let dt = (pair[1].time_ms - pair[0].time_ms) as f64 / 1000.0;
+            if dt <= 0.0 {
+                continue;
+            }
+            let speed = geo::distance((pair[0].lat, pair[0].lon), (pair[1].lat, pair[1].lon)) / dt;
+            if speed < STATIONARY_SPEED {
+                continue;
+            }
+            body += 1;
+            if speed < v_floor || speed > v_ceil {
+                body_out += 1;
+            }
+        }
+        if body >= 20 && (body_out as f64 / body as f64) > 0.15 {
+            continue;
+        }
+        let coordinate_times: Vec<_> = trial.iter().map(|p| (p.lat, p.lon, p.time_ms)).collect();
+        let buckets = speed_buckets(&coordinate_times, start_ms, total_sec);
+        let active: Vec<_> = buckets.iter().filter(|b| b.distance > 0.0).collect();
+        if active.len() >= 6 {
+            let out = active
+                .iter()
+                .filter(|b| {
+                    let dt = (b.end_time - b.begin_time) as f64 / 1000.0;
+                    let speed = b.distance / dt;
+                    speed < v_floor || speed > v_ceil
+                })
+                .count();
+            if out as f64 / active.len() as f64 > 0.40 {
+                continue;
+            }
+        }
+        selected = Some(trial);
+        break;
+    }
+    let Some(candidate) = selected else {
+        return 0;
+    };
+    let mut moved = 0;
+    for (dst, src) in pts.iter_mut().zip(candidate) {
+        if geo::distance((dst.lat, dst.lon), (src.lat, src.lon)) > 0.01 {
+            dst.lat = src.lat;
+            dst.lon = src.lon;
+            moved += 1;
+        }
+    }
+    moved
+}
+
 /// 吸附之后把「被拉开的相邻间距」压回限值内。
 ///
 /// `snap_checkpoints` 会把采样点挪到打卡点上、邻居按 1/(k+1) 一起平移。挪完
@@ -2003,6 +2163,102 @@ mod tests {
     use crate::error::Error;
     use crate::track::preflight::{Check, inspect};
     use rand::SeedableRng;
+
+    #[test]
+    fn redistribute_ignores_standstill_segments() {
+        let start = 1_700_000_000_000i64;
+        let lat0 = 47.38;
+        let lon0 = 123.95;
+        let mut pts = Vec::new();
+        let mut distance_m = 0.0;
+        for i in 0..=120 {
+            if i == 0 {
+                pts.push(TrackPoint {
+                    lat: lat0,
+                    lon: lon0,
+                    time_ms: start,
+                });
+                continue;
+            }
+            if i == 61 {
+                pts.push(TrackPoint {
+                    lat: lat0 + distance_m / geo::M_PER_DEG_LAT,
+                    lon: lon0,
+                    time_ms: start + i * 5_000,
+                });
+                continue;
+            }
+            distance_m += 15.0;
+            pts.push(TrackPoint {
+                lat: lat0 + distance_m / geo::M_PER_DEG_LAT,
+                lon: lon0,
+                time_ms: start + i * 5_000,
+            });
+        }
+        let before: Vec<TrackPoint> = pts.clone();
+        let len = geo::path_length(&pts.iter().map(|p| (p.lat, p.lon)).collect::<Vec<_>>());
+        let moved = redistribute_body_samples(&mut pts, start, 600, &[], len, 1.66, 4.76);
+        assert_eq!(moved, 0, "只有站定段时不该重排");
+        for (a, b) in before.iter().zip(pts.iter()) {
+            assert_eq!(a.time_ms, b.time_ms);
+            assert!((a.lat - b.lat).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn redistribute_body_samples_fixes_point_and_bucket_pace() {
+        let start = 1_700_000_000_000i64;
+        let lat0 = 47.38;
+        let lon0 = 123.95;
+        let mut distance_m = 0.0;
+        let mut pts = Vec::new();
+        for i in 0..=180 {
+            if i > 0 {
+                distance_m += if i < 28 {
+                    1.0
+                } else if i % 2 == 0 {
+                    5.0
+                } else {
+                    25.0
+                };
+            }
+            pts.push(TrackPoint {
+                lat: lat0 + distance_m / geo::M_PER_DEG_LAT,
+                lon: lon0,
+                time_ms: start + i * 5_000,
+            });
+        }
+        let fixed = [50, 100, 150];
+        let originals: Vec<_> = fixed.iter().map(|&i| pts[i]).collect();
+        let before_len = geo::path_length(&pts.iter().map(|p| (p.lat, p.lon)).collect::<Vec<_>>());
+        let moved = redistribute_body_samples(&mut pts, start, 900, &fixed, before_len, 1.66, 4.76);
+        assert!(moved > 0);
+        for (i, original) in fixed.iter().zip(originals) {
+            assert_eq!(pts[*i].lat, original.lat);
+            assert_eq!(pts[*i].lon, original.lon);
+            assert_eq!(pts[*i].time_ms, original.time_ms);
+        }
+        let times: Vec<i64> = pts.iter().map(|p| p.time_ms).collect();
+        let startup = startup_point_count(&times, start, 900);
+        for pair in pts.windows(2).skip(startup) {
+            let speed = geo::distance((pair[0].lat, pair[0].lon), (pair[1].lat, pair[1].lon)) / 5.0;
+            assert!((1.66..=4.76).contains(&speed), "主体段速度 {speed:.2} 越界");
+        }
+        let after_len = geo::path_length(&pts.iter().map(|p| (p.lat, p.lon)).collect::<Vec<_>>());
+        assert!((after_len - before_len).abs() < 0.1);
+        let buckets = speed_buckets(
+            &pts.iter()
+                .map(|p| (p.lat, p.lon, p.time_ms))
+                .collect::<Vec<_>>(),
+            start,
+            900,
+        );
+        let out = buckets
+            .iter()
+            .filter(|b| b.distance / 10.0 < 1.66 || b.distance / 10.0 > 4.76)
+            .count();
+        assert!(out <= 16, "90 个时间桶有 {out} 个越界");
+    }
 
     /// 本地诊断（issue #4）：起步窗口在 555 / 1200 / 1800 秒三个时长下的
     /// 数学结果，不用账号、不提交。调窗口口径前先看这张表，别拿真机试。
