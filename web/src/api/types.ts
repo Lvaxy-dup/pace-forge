@@ -140,7 +140,7 @@ export interface PointsResponse {
 }
 
 export interface PlanIssue {
-  severity?: 'fatal' | 'warn' | string;
+  severity?: 'fatal' | 'warn' | 'info' | string;
   code?: string;
   message?: string;
 }
@@ -158,11 +158,19 @@ export interface PlanResponse {
   trackMode?: string;
   stadiumFallback?: boolean;
   blocked?: boolean;
+  fatalCount?: number;
+  warnCount?: number;
+  infoCount?: number;
   issueSummary?: string;
   issues?: (PlanIssue | string)[];
+  issueItems?: PlanIssue[];
   policy?: {
     minDistance: number;
     validTime: number;
+    minRunTime?: number;
+    dailyCapM?: number;
+    paceRange?: [number, number] | null;
+    stepRange?: [number, number] | null;
   };
   fence?: FenceItem | null;
   checkpoints?: CheckpointItem[];
@@ -171,6 +179,57 @@ export interface PlanResponse {
   coords?: [number, number][];
   logs?: string[];
   note?: string;
+}
+
+export interface RecommendResponse {
+  distance: number;
+  minSafeDistance: number;
+  paceMin: number;
+  paceMax: number;
+  durationMin: number;
+  steps: number | null;
+  autoDur: boolean;
+  naturalJitter: boolean;
+  altMin: number;
+  altMax: number;
+  altSource: 'history' | 'geo' | 'default' | string;
+  whenMode: 'now' | 'at' | 'ago' | 'rand';
+  atTime: string;
+  daysAgo: number;
+  agoMin: number;
+  startTimeNote: string;
+  lane: number;
+  preferRoads: boolean;
+  suggestReverse: boolean;
+  anchor?: {
+    lat: number;
+    lng: number;
+    coord: 'gcj02' | 'bd09' | 'wgs84';
+    source: string;
+  } | null;
+  policySource: 'live' | 'outdoor_fallback' | 'default' | string;
+  policyNote: string;
+  strideRelaxed: boolean;
+  historyUsed: boolean;
+  policy: {
+    minDistance: number;
+    minRunTime: number;
+    dailyCapM: number;
+    validTime: number;
+    paceFast: number;
+    paceSlow: number;
+    stepBottom: number;
+    stepTop: number;
+    frozen: boolean;
+  };
+  expected: {
+    avgPaceSec: number;
+    bodyPaceSec: number;
+    cadence: number;
+    strideM: number;
+    startupSec: number;
+  };
+  reasons: string[];
 }
 
 export interface RunResponse {

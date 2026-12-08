@@ -173,6 +173,25 @@ pub(crate) fn handle_plan(
     respond_local(request, &f, lat, lng, steps, sport_type)
 }
 
+fn report_issue_items(report: &crate::track::Report) -> Vec<Value> {
+    report
+        .issues
+        .iter()
+        .map(|i| {
+            let severity = match i.level {
+                crate::track::preflight::Level::Fatal => "fatal",
+                crate::track::preflight::Level::Warn => "warn",
+                crate::track::preflight::Level::Info => "info",
+            };
+            json!({
+                "severity": severity,
+                "code": i.code,
+                "message": i.message,
+            })
+        })
+        .collect()
+}
+
 /// 在线预演成功时的响应：围栏、打卡点覆盖、抽稀轨迹、步频自相关。
 ///
 /// 这一段原来长在 `handle_plan` 的 `if let Ok(o)` 里，纯搬移：逻辑和文案一字未改。
@@ -271,6 +290,14 @@ fn respond_online(
         }
     };
 
+    let fatal_count = o.report.fatal_count();
+    let warn_count = o.report.warn_count();
+    let info_count = o
+        .report
+        .issues
+        .len()
+        .saturating_sub(fatal_count + warn_count);
+
     json_ok(
         request,
         json!({
@@ -284,8 +311,12 @@ fn respond_online(
             "bucketCount": o.sim.step_buckets.len(),
             "stepAutocorr": (ac * 1000.0).round() / 1000.0,
             "blocked": o.report.blocked(),
+            "fatalCount": fatal_count,
+            "warnCount": warn_count,
+            "infoCount": info_count,
             "issueSummary": o.report.summary(),
             "issues": o.report.lines(),
+            "issueItems": report_issue_items(&o.report),
             "fence": fence,
             "checkpoints": cps,
             "checkpointTotal": o.points.coords.len(),
@@ -297,6 +328,10 @@ fn respond_online(
             "policy": {
                 "minDistance": o.policy.min_distance,
                 "validTime": o.policy.valid_time,
+                "minRunTime": o.policy.min_run_time,
+                "dailyCapM": o.policy.daily_cap_m,
+                "paceRange": o.policy.pace_range.map(|(a, b)| [a.min(b), a.max(b)]),
+                "stepRange": o.policy.step_range.map(|(a, b)| [a.min(b), a.max(b)]),
             },
             "logs": logs.borrow().clone(),
             "note": "已连服务端：围栏与打卡点为真实数据，未提交",
@@ -495,6 +530,12 @@ fn respond_local(
             0.0
         }
     };
+    let fatal_count = report.fatal_count();
+    let warn_count = report.warn_count();
+    let info_count = report
+        .issues
+        .len()
+        .saturating_sub(fatal_count + warn_count);
     json_ok(
         request,
         json!({
@@ -520,8 +561,12 @@ fn respond_local(
             "avgCadence": (sim.avg_cadence * 10.0).round() / 10.0,
             "stepAutocorr": (ac * 1000.0).round() / 1000.0,
             "blocked": report.blocked(),
+            "fatalCount": fatal_count,
+            "warnCount": warn_count,
+            "infoCount": info_count,
             "issueSummary": report.summary(),
             "issues": issues,
+            "issueItems": report_issue_items(&report),
             "note": "本地预演，未提交到服务器",
         }),
     )

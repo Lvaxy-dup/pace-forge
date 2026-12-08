@@ -149,15 +149,20 @@ pub fn simulate(points: &[(f64, f64, i64)], p: &SimParams) -> Result<SimResult, 
         }
         let fat = fatigue_from_km(elapsed_km);
         // 目标步频走 biomech::gait：标定区间（≥2.0 m/s）是同一条回归
-        // `34.4 + 44.5v` 带疲劳衰减，行为不变。慢速跑（巡航 <2.0 m/s）
-        // 有两个差异：一是回归不许外推（12:00/km 外推出 96 步/分、被下限
-        // 夹平，实测真机 179，issue #7）；二是步频不跟着**瞬时**速度扫——
-        // 真机慢跑的步频顶在一个稳值上，速度的起伏全由步幅吸收（#7 真机
-        // 步频曲线近似水平线）。所以慢速跑的目标步频按巡航速度取一次，
-        // 之后只随疲劳度缓降；瞬时速度仍走 `speeds`，步幅在下面第 ③ 步
-        // 由等式反解，自动吸收全部起伏。
+        // `34.4 + 44.5v` 带疲劳衰减；慢速跑（巡航 <2.0 m/s）有两个差异：
+        // 一是回归不许外推（12:00/km 外推出 96 步/分、被下限夹平，实测真机
+        // 179，issue #7）；二是步频不跟着**瞬时**速度扫，按巡航速度取一次。
+        //
+        // ⚠️ 关键边界修复：巡航 ≥2.0 m/s 的正常慢跑（如 6'50"~8'15"/km，
+        // v_cruise ≈ 2.02~2.45 m/s）里，OU 波动、起步热身、过弯与中途停顿
+        // 会把相当比例的瞬时速度压到 2.0 m/s 以下。若直接把 v < 2.0 喂进
+        // `gait(v, fat)`，那些慢速点会跳到慢走锚点（最高 179 步/分），而
+        // 快速点同样抬高步频——V 型谷底的 Jensen 不等式会把整段平均步频拉高
+        // 25~40 步/分（如 163 vs 典型 133），必然触发 GAIT_MISMATCH 误报。
+        // 巡航在跑步区间时，瞬时低速点钳位在回归下界 2.0 m/s，既不向 2.0
+        // 以下外推回归，也不会把正常跑者的偶发减速错切换成 179 步/分快步走。
         let target_v = if v_cruise >= super::biomech::GAIT_REGRESSION_FLOOR_MPS {
-            v
+            v.max(super::biomech::GAIT_REGRESSION_FLOOR_MPS)
         } else {
             v_cruise
         };
@@ -750,6 +755,40 @@ mod tests {
         );
         for w in times.windows(2) {
             assert!(w[1] - w[0] >= 1000, "慢速段间隔不足 1 秒");
+        }
+    }
+
+    /// 正常慢跑（6'50"~8'00"/km，巡航在 2.0~2.45 m/s）不应因瞬时低速点
+    /// 掉入慢走分支（179 步/分）而拉偏平均步频、触发 GAIT_MISMATCH 或 STRIDE_OUT。
+    #[test]
+    fn moderate_jog_avoids_gait_mismatch_and_stride_out() {
+        for (sec, label) in [(840i64, "7'00\"/km"), (912i64, "7'36\"/km")] {
+            let pts = straight_track(400, sec);
+            for seed in 1u64..=10 {
+                let sp = SimParams {
+                    total_distance_m: 2000.0,
+                    total_sec: sec,
+                    start_ms: 1_730_000_000_000,
+                    target_steps: None,
+                    seed,
+                    ..Default::default()
+                };
+                let sim = simulate(&pts, &sp).expect("simulate");
+                let avg_v = sim.actual_length_m / sec as f64;
+                let typical = super::super::biomech::gait(avg_v, 0.0).cadence;
+                let diff = (sim.avg_cadence - typical).abs();
+                assert!(
+                    diff <= 22.0,
+                    "{label} seed={seed}: 平均步频 {:.1} 偏离典型值 {:.1} 达 {diff:.1} 步（>25 会触发 GAIT_MISMATCH）",
+                    sim.avg_cadence,
+                    typical
+                );
+                let stride = avg_v * 60.0 / sim.avg_cadence;
+                assert!(
+                    (0.40..=1.03).contains(&stride),
+                    "{label} seed={seed}: 推算步幅 {stride:.3}m 超出 [0.40, 1.03]"
+                );
+            }
         }
     }
 }

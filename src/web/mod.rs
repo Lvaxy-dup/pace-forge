@@ -42,8 +42,8 @@ use routes::{
     handle_egress_put, handle_fences, handle_gmttime, handle_login, handle_login_all,
     handle_login_one, handle_logout_one, handle_netcheck, handle_obs_fetch, handle_overview,
     handle_plan, handle_points, handle_presets_delete, handle_presets_get, handle_presets_save,
-    handle_raw, handle_record_detail, handle_records, handle_run, handle_semester,
-    handle_starttimes, handle_submissions, handle_switch, handle_toggle,
+    handle_raw, handle_recommend, handle_record_detail, handle_records, handle_run,
+    handle_semester, handle_starttimes, handle_submissions, handle_switch, handle_toggle,
 };
 
 /// 同时在处理的请求上限。
@@ -315,6 +315,7 @@ fn handle(mut request: tiny_http::Request, state: Shared) -> Result<(), Error> {
             json_ok(request, json!({"ok": true, "version": crate::VERSION}))
         }
         (Method::Get, "/api/overview") => handle_overview(request, state),
+        (Method::Get, "/api/recommend") => handle_recommend(request, state, &query),
         (Method::Get, "/api/gmttime") => handle_gmttime(request, state),
         (Method::Get, "/api/submissions") => handle_submissions(request, state),
         (Method::Post, "/api/audit") => {

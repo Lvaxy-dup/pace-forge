@@ -16,6 +16,7 @@ import type {
   OverviewResponse,
   PlanResponse,
   PointsResponse,
+  RecommendResponse,
   RoutePreset,
   RunResponse,
   SemesterResponse,
@@ -199,6 +200,19 @@ export const api = {
   },
   plan: (body: Record<string, unknown>) =>
     apiFetch<PlanResponse>('/api/plan', { method: 'POST', body: JSON.stringify(body) }),
+  recommend: (params?: { sportType?: number; distance?: number; lat?: number; lng?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.sportType !== undefined) qs.set('sportType', String(params.sportType));
+    if (params?.distance !== undefined && Number.isFinite(params.distance) && params.distance > 0) {
+      qs.set('distance', String(params.distance));
+    }
+    if (params?.lat !== undefined && params?.lng !== undefined && Number.isFinite(params.lat) && Number.isFinite(params.lng)) {
+      qs.set('lat', String(params.lat));
+      qs.set('lng', String(params.lng));
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiFetch<RecommendResponse>(`/api/recommend${suffix}`, { cache: 'no-store' });
+  },
   run: (body: Record<string, unknown>) =>
     apiFetch<RunResponse>('/api/run', { method: 'POST', body: JSON.stringify(body) }),
   batch: (body: Record<string, unknown>) =>

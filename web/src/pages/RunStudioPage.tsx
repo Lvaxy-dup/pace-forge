@@ -10,6 +10,7 @@ import {
   Eraser,
   Flag,
   Gauge,
+  Info,
   Layers,
   MapPin,
   Pencil,
@@ -20,13 +21,16 @@ import {
   Shuffle,
   Sparkles,
   Trash2,
+  Wand2,
   XCircle,
 } from 'lucide-react';
 import { api } from '@/api/client';
 import type {
   CheckpointItem,
   FenceItem,
+  PlanIssue,
   PlanResponse,
+  RecommendResponse,
   RoutePreset,
   RunResponse,
   StartTimePreview,
@@ -41,6 +45,55 @@ function fmtPaceSec(secPerKm: number): string {
   return `${Math.floor(total / 60)}′${String(total % 60).padStart(2, '0')}″`;
 }
 
+function estimateGait(vMps: number): { cadence: number; stride: number } {
+  if (!(vMps > 0)) return { cadence: 0, stride: 0 };
+  if (vMps >= 2.0) {
+    let cadence = Math.max(100, Math.min(210, 34.4 + 44.5 * vMps));
+    let stride = (vMps * 60) / cadence;
+    if (stride > 1.7 || stride < 0.5) {
+      stride = Math.max(0.5, Math.min(1.7, stride));
+      cadence = (vMps * 60) / stride;
+    }
+    return { cadence, stride };
+  }
+  const anchor = 0.9733;
+  const stride0 = Math.max(
+    1e-6,
+    Math.min(anchor, vMps >= 1.4 ? 0.47 + ((vMps - 1.4) * (anchor - 0.47)) / 0.6 : (0.47 * vMps) / 1.4),
+  );
+  const cadence = Math.max(60, (vMps * 60) / stride0);
+  return { cadence, stride: (vMps * 60) / cadence };
+}
+
+function normalizePlanIssues(plan: PlanResponse): { severity: 'fatal' | 'warn' | 'info'; text: string }[] {
+  if (Array.isArray(plan.issueItems) && plan.issueItems.length > 0) {
+    return plan.issueItems.map((item) => {
+      const sev = item.severity === 'fatal' ? 'fatal' : item.severity === 'info' ? 'info' : 'warn';
+      const prefix = item.code ? `[${item.code}] ` : '';
+      return { severity: sev, text: `${prefix}${item.message || ''}` };
+    });
+  }
+  return (plan.issues ?? []).map((item) => {
+    if (typeof item === 'object' && item !== null) {
+      const obj = item as PlanIssue;
+      const sev = obj.severity === 'fatal' ? 'fatal' : obj.severity === 'info' ? 'info' : 'warn';
+      return {
+        severity: sev,
+        text: `${obj.code ? `[${obj.code}] ` : ''}${obj.message || ''}`,
+      };
+    }
+    const raw = String(item);
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('✗') || trimmed.startsWith('×') || trimmed.includes('致命')) {
+      return { severity: 'fatal', text: raw };
+    }
+    if (trimmed.startsWith('·') || trimmed.startsWith('•') || trimmed.includes('提示')) {
+      return { severity: 'info', text: raw };
+    }
+    return { severity: 'warn', text: raw };
+  });
+}
+
 export function RunStudioPage() {
   const queryClient = useQueryClient();
   const toast = useToast();
@@ -50,10 +103,10 @@ export function RunStudioPage() {
   const [routeMode, setRouteMode] = useState<'free' | 'stadium' | 'draw'>('free');
   const [lane, setLane] = useState('1');
   const [distance, setDistance] = useState('2.0');
-  const [paceMin, setPaceMin] = useState('5.8');
-  const [paceMax, setPaceMax] = useState('6.8');
+  const [paceMin, setPaceMin] = useState('6.5');
+  const [paceMax, setPaceMax] = useState('7.1');
   const [autoDur, setAutoDur] = useState(true);
-  const [duration, setDuration] = useState('13');
+  const [duration, setDuration] = useState('13.6');
   const [naturalJitter, setNaturalJitter] = useState(true);
   const [altMin, setAltMin] = useState('');
   const [altMax, setAltMax] = useState('');
@@ -92,6 +145,8 @@ export function RunStudioPage() {
   // 规划 & 提交结果
   const [planLoading, setPlanLoading] = useState(false);
   const [pointsLoading, setPointsLoading] = useState(false);
+  const [recommendLoading, setRecommendLoading] = useState(false);
+  const [recommendInfo, setRecommendInfo] = useState<RecommendResponse | null>(null);
   const [planResult, setPlanResult] = useState<PlanResponse | null>(null);
   const [runResult, setRunResult] = useState<RunResponse | null>(null);
   const [confirmState, setConfirmState] = useState<{
@@ -112,6 +167,16 @@ export function RunStudioPage() {
     queryFn: api.presets,
     staleTime: 60_000,
   });
+
+  // 后台读取当前学校规则，驱动安全区仪表与步幅预警
+  const { data: policyRecommend } = useQuery({
+    queryKey: ['recommend-policy', sportType],
+    queryFn: () => api.recommend({ sportType: Number(sportType) }),
+    staleTime: 300_000,
+    retry: 0,
+  });
+
+  const activePolicy = recommendInfo?.policy ?? policyRecommend?.policy ?? null;
 
   const presets = presetsData?.items ?? [];
 
@@ -134,26 +199,71 @@ export function RunStudioPage() {
     return Number(duration) || 12;
   }, [autoDur, distance, paceMin, paceMax, duration]);
 
-  // 实时「平均配速 vs 主体配速」安全区估算（参考 README：起步窗口约占 ~14.5% 时长且几乎不产里程）
+  // 实时「平均配速 / 主体配速 / 步幅步频」安全区估算（与后端 15.5% 起步窗口及步态模型对齐）
   const paceAnalysis = useMemo(() => {
     const dist = Number(distance);
     const durMin = computedDur;
     if (!(dist > 0) || !(durMin > 0)) return null;
     const totalSec = durMin * 60;
-    const startupSec = Math.min(110, Math.round(totalSec * 0.145));
+    const startupSec = Math.round(totalSec * 0.155);
     const avgPaceSec = totalSec / dist;
-    const bodyPaceSec = Math.max(60, totalSec - startupSec) / dist;
-    // 常见学校配速安全区间 5'00" (300s) ~ 10'00" (600s)
-    const lowerBound = 300;
-    const upperBound = 600;
+    const bodyPaceSec = Math.max(60, (totalSec - startupSec) / (dist * (1 - 0.011)));
+    const avgV = (dist * 1000) / Math.max(1, totalSec);
+    const g = estimateGait(avgV);
+
+    const paceFast = activePolicy?.paceFast ?? 3.0;
+    const paceSlow = activePolicy?.paceSlow ?? 10.0;
+    const lowerBound = paceFast * 60;
+    const upperBound = paceSlow * 60;
     const marginLo = bodyPaceSec - lowerBound;
-    const marginHi = upperBound - bodyPaceSec;
+    const marginHi = upperBound - avgPaceSec;
     const minMargin = Math.min(marginLo, marginHi);
-    const status: 'safe' | 'edge' | 'danger' =
-      minMargin < 0 ? 'danger' : minMargin < 45 ? 'edge' : 'safe';
-    const pct = Math.max(0, Math.min(100, ((bodyPaceSec - 240) / (660 - 240)) * 100));
-    return { avgPaceSec, bodyPaceSec, status, minMargin, pct, startupSec };
-  }, [distance, computedDur]);
+
+    const manualSteps = steps.trim() ? Number(steps) : 0;
+    const manualCad = manualSteps > 0 ? (manualSteps * 60) / Math.max(1, totalSec) : null;
+    const gaitRisk = manualCad !== null && Math.abs(manualCad - g.cadence) > 22;
+    const strideRisk = g.stride > 1.04 || g.stride < 0.42;
+
+    let status: 'safe' | 'edge' | 'danger' = 'safe';
+    let hint = '';
+    if (avgPaceSec < lowerBound || avgPaceSec > upperBound || marginLo < 0) {
+      status = 'danger';
+      hint =
+        marginLo < 0
+          ? `扣掉起步窗口后主体配速突破学校上限 ${fmtPaceSec(lowerBound)}，易触发越界`
+          : `平均配速超出学校区间 ${fmtPaceSec(lowerBound)}~${fmtPaceSec(upperBound)}`;
+    } else if (gaitRisk) {
+      status = 'edge';
+      hint = `手填步数折合 ${Math.round(manualCad!)} 步/分，与典型步频 ${Math.round(g.cadence)} 差较大，建议清空目标步数或点智能配参`;
+    } else if (strideRisk) {
+      status = 'edge';
+      hint = `预估步幅 ${g.stride.toFixed(2)} m 偏接近 1.03 m 告警线，建议稍微放慢配速或点智能配参`;
+    } else if (minMargin < 45) {
+      status = 'edge';
+      hint = '扣掉起步窗口后主体配速偏贴边，建议留足安全余量';
+    }
+
+    const scaleLo = Math.max(120, lowerBound - 60);
+    const scaleHi = upperBound + 60;
+    const pct = Math.max(0, Math.min(100, ((bodyPaceSec - scaleLo) / (scaleHi - scaleLo)) * 100));
+    const safeLeftPct = ((lowerBound - scaleLo) / (scaleHi - scaleLo)) * 100;
+    const safeRightPct = ((scaleHi - upperBound) / (scaleHi - scaleLo)) * 100;
+    return {
+      avgPaceSec,
+      bodyPaceSec,
+      status,
+      minMargin,
+      pct,
+      safeLeftPct,
+      safeRightPct,
+      startupSec,
+      cadence: g.cadence,
+      stride: g.stride,
+      paceFast,
+      paceSlow,
+      hint,
+    };
+  }, [distance, computedDur, activePolicy, steps]);
 
   const coordSwapped = useMemo(() => {
     const a = Number(latStr);
@@ -214,11 +324,62 @@ export function RunStudioPage() {
 
   const drawnLengthM = useMemo(() => polylineLengthM(drawnPoints), [drawnPoints]);
 
-  const handleApplyRecommendedPace = () => {
-    setPaceMin('6.5');
-    setPaceMax('7.4');
-    setAutoDur(true);
-    toast.push('已调整为安全配速区间（主体配速落在 5′50″~6′30″ 中央区）', 'success');
+  const handleSmartRecommend = async (useOptimalDistance = false) => {
+    setRecommendLoading(true);
+    try {
+      const curDist = Number(distance);
+      // 若起点经纬度填反，先一并传入由后端纠正并写回
+      const rawA = Number(latStr);
+      const rawB = Number(lngStr);
+      const reqLat = startAnchor?.[0] ?? (latStr.trim() && Number.isFinite(rawA) ? rawA : undefined);
+      const reqLng = startAnchor?.[1] ?? (lngStr.trim() && Number.isFinite(rawB) ? rawB : undefined);
+      const res = await api.recommend({
+        sportType: Number(sportType),
+        distance: !useOptimalDistance && curDist > 0 ? curDist : undefined,
+        lat: reqLat,
+        lng: reqLng,
+      });
+      setRecommendInfo(res);
+      // 1. 核心里程 / 配速 / 时长 / 自然浮动 / 步数自动推算
+      setDistance(String(res.distance));
+      setPaceMin(String(res.paceMin));
+      setPaceMax(String(res.paceMax));
+      setAutoDur(res.autoDur ?? true);
+      setDuration(String(res.durationMin));
+      setSteps('');
+      setNaturalJitter(res.naturalJitter ?? true);
+      // 2. 海拔区间（历史实测 / 地理高程估算）
+      if (Number.isFinite(res.altMin) && Number.isFinite(res.altMax)) {
+        setAltMin(String(res.altMin));
+        setAltMax(String(res.altMax));
+      }
+      // 3. 安全起跑时刻（防深夜红线 & 防单一整点集中）
+      if (res.whenMode) {
+        setWhenMode(res.whenMode);
+        if (res.atTime) setAtTime(res.atTime);
+        if (Number.isFinite(res.daysAgo)) setDaysAgo(String(res.daysAgo));
+        if (Number.isFinite(res.agoMin)) setAgoMin(String(res.agoMin));
+      }
+      // 4. 操场道次轮换 & 真实路网开关
+      if (Number.isFinite(res.lane) && res.lane >= 1 && res.lane <= 8) {
+        setLane(String(res.lane));
+      }
+      setNoRoads(!res.preferRoads);
+      // 5. 坐标自动补全 / 经纬度填反纠正
+      if (res.anchor && (res.anchor.source === 'swapped_fix' || res.anchor.source === 'fence' || res.anchor.source === 'history')) {
+        setCoordSys(res.anchor.coord || 'gcj02');
+        setLatStr(res.anchor.lat.toFixed(6));
+        setLngStr(res.anchor.lng.toFixed(6));
+      }
+      toast.push(
+        `全维度智能配参完成：${res.distance} km · 配速 ${res.paceMin}~${res.paceMax} · 海拔 ${res.altMin}~${res.altMax}m · ${res.whenMode === 'now' ? '现在开始' : `定时 ${res.atTime}`}`,
+        'success',
+      );
+    } catch (err) {
+      toast.push(err instanceof Error ? err.message : '智能配参失败', 'error');
+    } finally {
+      setRecommendLoading(false);
+    }
   };
 
   const handleLoadPreset = (id: string) => {
@@ -438,10 +599,15 @@ export function RunStudioPage() {
         setCheckpoints(res.checkpoints);
       }
       setShowPreviewTrack(true);
-      toast.push(
-        res.blocked ? '轨迹已生成，但存在致命自检问题' : '轨迹生成完成，自检通过',
-        res.blocked ? 'warn' : 'success',
-      );
+      const normIssues = normalizePlanIssues(res);
+      const warns = res.warnCount ?? normIssues.filter((i) => i.severity === 'warn').length;
+      if (res.blocked) {
+        toast.push('轨迹已生成，但存在致命自检问题', 'warn');
+      } else if (warns > 0) {
+        toast.push(`轨迹已生成，存在 ${warns} 条警告（可点「智能配参」自动优化）`, 'warn');
+      } else {
+        toast.push('轨迹生成完成，零警告自检通过', 'success');
+      }
     } catch (err) {
       toast.push(err instanceof Error ? err.message : '生成轨迹失败', 'error');
     } finally {
@@ -545,6 +711,15 @@ export function RunStudioPage() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => void handleSmartRecommend(false)}
+            loading={recommendLoading}
+          >
+            <Wand2 className="size-3.5 text-[var(--brand)]" />
+            智能配参
+          </Button>
           <Button variant="outline" size="sm" onClick={() => void handleFetchPoints()} loading={pointsLoading}>
             <Compass className="size-3.5" />
             查围栏 / 点位
@@ -731,35 +906,48 @@ export function RunStudioPage() {
               />
             </div>
 
-            {/* 实时主体配速安全区仪表 */}
+            {/* 实时主体配速 & 步态安全区仪表 */}
             {paceAnalysis && (
               <div className="space-y-1.5 border-t border-[var(--border)] pt-2.5 text-[11px]">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-1">
                   <span className="text-[var(--muted)]">
-                    平均 <b className="font-mono-num text-[var(--ink)]">{fmtPaceSec(paceAnalysis.avgPaceSec)}</b> · 估算主体{' '}
-                    <b className="font-mono-num text-[var(--ink)]">{fmtPaceSec(paceAnalysis.bodyPaceSec)}</b>
+                    平均 <b className="font-mono-num text-[var(--ink)]">{fmtPaceSec(paceAnalysis.avgPaceSec)}</b> · 主体{' '}
+                    <b className="font-mono-num text-[var(--ink)]">{fmtPaceSec(paceAnalysis.bodyPaceSec)}</b> · 步幅{' '}
+                    <b className="font-mono-num text-[var(--ink)]">{paceAnalysis.stride.toFixed(2)}m</b>
                   </span>
-                  <Badge
-                    tone={
-                      paceAnalysis.status === 'safe'
-                        ? 'success'
+                  <div className="flex items-center gap-1.5">
+                    <Badge
+                      tone={
+                        paceAnalysis.status === 'safe'
+                          ? 'success'
+                          : paceAnalysis.status === 'edge'
+                            ? 'warn'
+                            : 'danger'
+                      }
+                    >
+                      {paceAnalysis.status === 'safe'
+                        ? '零警告区'
                         : paceAnalysis.status === 'edge'
-                          ? 'warn'
-                          : 'danger'
-                    }
-                  >
-                    {paceAnalysis.status === 'safe'
-                      ? '安全区'
-                      : paceAnalysis.status === 'edge'
-                        ? '贴边易红'
-                        : '可能越界'}
-                  </Badge>
+                          ? '偏贴边'
+                          : '可能越界'}
+                    </Badge>
+                    <button
+                      type="button"
+                      onClick={() => void handleSmartRecommend(false)}
+                      disabled={recommendLoading}
+                      className="cursor-pointer font-semibold text-[var(--brand-text)] hover:underline disabled:opacity-50"
+                    >
+                      {recommendLoading ? '计算中…' : '智能配参'}
+                    </button>
+                  </div>
                 </div>
-                <div className="relative h-2 w-full overflow-hidden rounded-full bg-[var(--surface)] border border-[var(--border)]">
-                  {/* 5'00" ~ 10'00" 安全绿区 */}
+                <div className="relative h-2 w-full overflow-hidden rounded-full border border-[var(--border)] bg-[var(--surface)]">
                   <div
                     className="absolute top-0 bottom-0 bg-[var(--brand)]/25"
-                    style={{ left: '14.3%', right: '14.3%' }}
+                    style={{
+                      left: `${paceAnalysis.safeLeftPct}%`,
+                      right: `${paceAnalysis.safeRightPct}%`,
+                    }}
                   />
                   <div
                     className={cn(
@@ -773,18 +961,72 @@ export function RunStudioPage() {
                     style={{ left: `${paceAnalysis.pct}%` }}
                   />
                 </div>
-                {paceAnalysis.status !== 'safe' && (
-                  <div className="flex items-center justify-between pt-0.5 text-[11px] text-[var(--warn-text)]">
-                    <span>扣掉起步窗口后主体配速偏贴边，建议留足余量</span>
+                <div className="flex items-center justify-between text-[10px] text-[var(--muted)]">
+                  <span>
+                    规则配速 {paceAnalysis.paceFast.toFixed(1)}~{paceAnalysis.paceSlow.toFixed(1)} 分/km
+                    {activePolicy?.minDistance ? ` · 最低 ${activePolicy.minDistance}m` : ''}
+                  </span>
+                  <span>典型步频 ~{Math.round(paceAnalysis.cadence)} 步/分</span>
+                </div>
+                {paceAnalysis.hint && (
+                  <div className="flex items-center justify-between gap-2 pt-0.5 text-[11px] text-[var(--warn-text)]">
+                    <span>{paceAnalysis.hint}</span>
                     <button
                       type="button"
-                      onClick={handleApplyRecommendedPace}
-                      className="cursor-pointer font-semibold text-[var(--brand-text)] hover:underline"
+                      onClick={() => void handleSmartRecommend(false)}
+                      className="shrink-0 cursor-pointer font-semibold text-[var(--brand-text)] hover:underline"
                     >
-                      一键安全配速
+                      一键修正
                     </button>
                   </div>
                 )}
+              </div>
+            )}
+
+            {recommendInfo && (
+              <div className="space-y-1.5 rounded-lg border border-[var(--brand)]/30 bg-[var(--brand)]/5 px-2.5 py-2 text-[11px]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-[var(--brand-text)]">
+                    全维度智能配参已应用（{recommendInfo.policyNote}）
+                  </span>
+                  <div className="flex items-center gap-2">
+                    {recommendInfo.minSafeDistance < recommendInfo.distance && (
+                      <button
+                        type="button"
+                        onClick={() => void handleSmartRecommend(true)}
+                        className="cursor-pointer text-[10px] font-medium text-[var(--brand-text)] hover:underline"
+                      >
+                        用最低安全里程 {recommendInfo.minSafeDistance}km
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setRecommendInfo(null)}
+                      className="cursor-pointer text-[10px] text-[var(--muted)] hover:text-[var(--ink)]"
+                    >
+                      收起
+                    </button>
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-1.5 text-[10px]">
+                  <span className="rounded bg-[var(--surface)] px-1.5 py-0.5 text-[var(--ink)] border border-[var(--border)]">
+                    海拔 {recommendInfo.altMin}~{recommendInfo.altMax}m
+                  </span>
+                  <span className="rounded bg-[var(--surface)] px-1.5 py-0.5 text-[var(--ink)] border border-[var(--border)]">
+                    时刻 {recommendInfo.whenMode === 'now' ? '现在开始' : `${recommendInfo.daysAgo === 1 ? '昨天' : '今天'} ${recommendInfo.atTime}`}
+                  </span>
+                  <span className="rounded bg-[var(--surface)] px-1.5 py-0.5 text-[var(--ink)] border border-[var(--border)]">
+                    道次 第{recommendInfo.lane}道 · 沿路拟合
+                  </span>
+                  <span className="rounded bg-[var(--surface)] px-1.5 py-0.5 text-[var(--ink)] border border-[var(--border)]">
+                    步数 自动推算
+                  </span>
+                </div>
+                <ul className="list-disc space-y-0.5 pl-4 text-[10.5px] leading-relaxed text-[var(--muted)]">
+                  {recommendInfo.reasons.map((r, i) => (
+                    <li key={i}>{r}</li>
+                  ))}
+                </ul>
               </div>
             )}
 
@@ -1215,36 +1457,62 @@ export function RunStudioPage() {
                 </div>
               </div>
 
-              {planResult.issues && planResult.issues.length > 0 && (
-                <div className="mt-4 space-y-2">
-                  {planResult.issues.map((item, idx) => {
-                    const isObj = typeof item === 'object' && item !== null;
-                    const sev = isObj ? item.severity : 'warn';
-                    const text = isObj
-                      ? `${item.code ? `[${item.code}] ` : ''}${item.message || ''}`
-                      : String(item);
-                    const fatal = sev === 'fatal';
-                    return (
-                      <div
-                        key={idx}
-                        className={cn(
-                          'flex items-start gap-2 rounded-xl border px-3 py-2 text-xs',
-                          fatal
-                            ? 'border-[var(--danger-border)] bg-[var(--danger-soft)] text-[var(--danger-text)]'
-                            : 'border-[var(--warn-border)] bg-[var(--warn-soft)] text-[var(--warn-text)]',
-                        )}
-                      >
-                        {fatal ? (
-                          <XCircle className="mt-0.5 size-3.5 shrink-0" />
-                        ) : (
-                          <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
-                        )}
-                        <span>{text}</span>
+              {(() => {
+                const items = normalizePlanIssues(planResult);
+                if (items.length === 0) return null;
+                const hasWarnOrFatal = items.some((x) => x.severity === 'fatal' || x.severity === 'warn');
+                return (
+                  <div className="mt-4 space-y-2">
+                    {hasWarnOrFatal && (
+                      <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--brand)]/30 bg-[var(--brand)]/5 px-3 py-2 text-xs">
+                        <span className="text-[var(--ink)]">
+                          检测到警告或阻断项，可一键应用「智能配参」自动消除步频、步幅与配速警告。
+                        </span>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => void handleSmartRecommend(false)}
+                          loading={recommendLoading}
+                        >
+                          <Wand2 className="size-3.5 text-[var(--brand)]" />
+                          一键修正参数
+                        </Button>
                       </div>
-                    );
-                  })}
-                </div>
-              )}
+                    )}
+                    {items.map((item, idx) => {
+                      const fatal = item.severity === 'fatal';
+                      const info = item.severity === 'info';
+                      return (
+                        <div
+                          key={idx}
+                          className={cn(
+                            'flex items-start gap-2 rounded-xl border px-3 py-2 text-xs',
+                            fatal
+                              ? 'border-[var(--danger-border)] bg-[var(--danger-soft)] text-[var(--danger-text)]'
+                              : info
+                                ? 'border-[var(--border)] bg-[var(--subtle)]/70 text-[var(--muted)]'
+                                : 'border-[var(--warn-border)] bg-[var(--warn-soft)] text-[var(--warn-text)]',
+                          )}
+                        >
+                          {fatal ? (
+                            <XCircle className="mt-0.5 size-3.5 shrink-0" />
+                          ) : info ? (
+                            <Info className="mt-0.5 size-3.5 shrink-0 text-[var(--muted)]" />
+                          ) : (
+                            <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+                          )}
+                          <span className="flex-1">{item.text}</span>
+                          {info && (
+                            <span className="shrink-0 rounded-md border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]">
+                              参考提示 · 不影响提交
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
 
               {planResult.logs && planResult.logs.length > 0 && (
                 <details className="mt-4">

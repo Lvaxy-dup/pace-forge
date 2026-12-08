@@ -1241,13 +1241,20 @@ pub fn sample_by_time_with_ratio(
     let v0 = total_len / total_sec;
     // 逐点速度上下限。
     //
-    // `v_floor` 来自服务端规则里的配速下限，它约束的是**整条记录的平均配速**；
-    // 拿它当逐点下限会把瞬时速度压在一个很窄的带子里——实测真机 `ΔtotalDis`
-    // 标准差 9.44 米、最大 31.07 米，而我们按 `v_floor` 硬卡只有 1.76 米的标准差。
-    // 所以逐点下限放宽到规则下限的 `SPEED_FLOOR_RATIO`（真机最慢的点
-    // 确实跑到过 0.06 m/s），平均配速仍由末尾那道「累计弧长归一」保证，
-    // `preflight` 的 `PACE_OUT` 看的也是平均值。
-    let floor = (v_floor * SPEED_FLOOR_RATIO).max(MIN_POINT_SPEED_MPS);
+    // 当调用方传入真实学校配速带（`v_ceil <= 7.0 m/s`，覆盖最快到 2'23"/km 的
+    // 全部校园规则；测试夹具 7.68/8.0 m/s 保持原路径逐字节不变）且巡航本身
+    // 位于规则下限之上时：
+    // - 主体逐点下限抬到 `v_floor * 0.86`（经过起步窗口 15.5% 压缩后主体段
+    //   会被放大 ~1.17×，`0.86 × 1.17 ≈ 1.01`，使直道与缓弯稳定落在学校区间内）；
+    // - 中途停顿点（0.06 m/s）与 ~10.6% GPS 掉点（0 m/s）仍在后续步骤独立注入，
+    //   继续保持真机同款的 ΔtotalDis 离散度与纵轴量程，但不再把 15%~20% 的正常
+    //   跑步段压进 `[1.0, v_floor)` 触发 PACE_OUT_BODY。
+    let strict_school_band = v_ceil <= 7.0;
+    let floor = if strict_school_band && v0 > v_floor * 1.05 {
+        (v_floor * 0.86).max(MIN_POINT_SPEED_MPS)
+    } else {
+        (v_floor * SPEED_FLOOR_RATIO).max(MIN_POINT_SPEED_MPS)
+    };
     // 上限同时受「规则上限」和真机实测上限约束：真机最快的采样点 6.21 m/s
     // （31.07m / 5s），按 8 m/s 放开能跑出 40m 的相邻间隔，
     // `detect` 会当场报「不像走出来的」。
@@ -1300,7 +1307,14 @@ pub fn sample_by_time_with_ratio(
     // 有机越界），削下来的量顺延到后面有余量的间隔，总里程一点不变。
     // v_ceil 宽松（测试夹具 8.0 m/s）时这个上限远大于实际步长，是无操作。
     {
-        let caps: Vec<f64> = dts.iter().map(|&dt| ceil * dt * 1.15).collect();
+        // 学校明确下发配速上限时（如 3'00"=5.56m/s、5'00"=3.33m/s），起步压缩
+        // 拉伸后的主体步长不得再放大 1.15× 顶出学校上限，否则会批量触发 PACE_OUT_BODY。
+        let cap_v = if strict_school_band {
+            (v_ceil * 0.98).max(floor + 0.1)
+        } else {
+            ceil * 1.15
+        };
+        let caps: Vec<f64> = dts.iter().map(|&dt| cap_v * dt).collect();
         cap_advances(&mut s, &caps, total_len);
     }
 
@@ -1324,6 +1338,12 @@ pub fn sample_by_time_with_ratio(
     //
     // ⚠️ 必须在**钉扎之前**：钉扎把点拉到打卡点上，掉点把后一个点往回拉，
     // 两者撞在一起就会把「首次经过」的命中点拽偏 ⇒ 首过序可能乱。
+    let avg_dt = total_sec / dts.len().max(1) as f64;
+    let max_catchup_m = if strict_school_band {
+        30.0_f64.min((v_ceil * avg_dt * 0.98).max(12.0))
+    } else {
+        30.0
+    };
     apply_gps_dropouts(
         &mut s,
         path,
@@ -1332,8 +1352,8 @@ pub fn sample_by_time_with_ratio(
         seed,
         startup_k,
         checkpoints,
-        // 补段上限：真机 `ΔtotalDis` 的 p99 是 30.6m，体检按 p99 卡 ⇒ 取 30m。
-        30.0,
+        // 补段上限：真机 `ΔtotalDis` 的 p99 是 30.6m；存在学校速度上限时同时不超过 v_ceil × dt。
+        max_catchup_m,
     );
 
     // 把最近的采样弧长**对齐到打卡点**（在弧长空间做，不是事后挪点）。
@@ -4202,5 +4222,66 @@ mod tests {
             best <= CORNER_CHORD_TOL_M + 0.5,
             "160° 折返被切掉 {best:.2}m，入场尾巴会被抹成一条直线"
         );
+    }
+
+    /// 真实学校配速带（[3.0, 10.0] 与 [5.0, 10.0]）下，主体段越界比例应远低于 15%
+    /// 告警线，且保留真机量级的 ΔtotalDis 起伏（不是匀速直线）。
+    #[test]
+    fn school_speed_band_keeps_body_pace_in_range() {
+        let path = oval_1683();
+        let total_sec = 735i64; // ~1683m / 735s ≈ 2.29 m/s (7'17"/km)
+        let times = sample_times(total_sec, START_MS_SAMPLE_RATE_TESTS, SAMPLE_INTERVAL_SEC);
+        for (fast_min, slow_min) in [(3.0f64, 10.0f64), (5.0f64, 10.0f64)] {
+            let v_floor = 1000.0 / (slow_min * 60.0);
+            let v_ceil = 1000.0 / (fast_min * 60.0);
+            for seed in 1u64..=12 {
+                let mut pts = sample_by_time(
+                    &path,
+                    &times,
+                    seed,
+                    &kinematics::KinParams::default(),
+                    v_floor,
+                    v_ceil,
+                    &[],
+                    &[],
+                );
+                compress_startup(
+                    &mut pts,
+                    START_MS_SAMPLE_RATE_TESTS,
+                    total_sec,
+                    Some(v_ceil),
+                    &[],
+                );
+                let mut body = 0usize;
+                let mut out = 0usize;
+                for w in pts.windows(2) {
+                    let dt = (w[1].time_ms - w[0].time_ms) as f64 / 1000.0;
+                    if dt <= 0.0 {
+                        continue;
+                    }
+                    let v = geo::distance((w[0].lat, w[0].lon), (w[1].lat, w[1].lon)) / dt;
+                    if v < 1.0 {
+                        continue;
+                    }
+                    body += 1;
+                    let pace = 1000.0 / v / 60.0;
+                    if pace < fast_min || pace > slow_min {
+                        out += 1;
+                    }
+                }
+                let ratio = out as f64 / body.max(1) as f64;
+                assert!(
+                    ratio <= preflight::PACE_BODY_OUT_WARN,
+                    "区间 [{fast_min}, {slow_min}] seed={seed}: 主体越界 {out}/{body} = {:.1}% 超过 15% 告警线",
+                    ratio * 100.0
+                );
+                let st = cadence_stats(&pts);
+                assert!(
+                    st.dd_stdev_m > 3.0,
+                    "区间 [{fast_min}, {slow_min}] seed={seed}: ΔtotalDis 标准差 {:.2}m 过小（退化为匀速）",
+                    st.dd_stdev_m
+                );
+            }
+        }
     }
 }
