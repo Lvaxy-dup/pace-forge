@@ -681,14 +681,12 @@ export function RunStudioPage() {
     const chosen = list[Number(idxStr)];
     if (!chosen) return;
     setFence(chosen);
-    const ring = chosen.ringGcj && chosen.ringGcj.length >= 3 ? chosen.ringGcj : chosen.ring;
-    if (ring.length >= 3) {
-      const lat = ring.reduce((acc, p) => acc + p[0], 0) / ring.length;
-      const lng = ring.reduce((acc, p) => acc + p[1], 0) / ring.length;
+    if (chosen.anchorGcj) {
+      const [lat, lng] = chosen.anchorGcj;
       setCoordSys('gcj02');
       setLatStr(lat.toFixed(6));
       setLngStr(lng.toFixed(6));
-      toast.push(`已定位到「${chosen.name}」中心`, 'info');
+      toast.push(`已定位到「${chosen.name}」内部锚点，可在地图上调整实际起点`, 'info');
     }
   };
 
@@ -737,6 +735,15 @@ export function RunStudioPage() {
     durMinutes: number,
     startAtMs?: number,
   ): Record<string, unknown> => {
+    if (Boolean(latStr.trim()) !== Boolean(lngStr.trim()) ||
+        ((latStr.trim() || lngStr.trim()) && !startAnchor)) {
+      throw new Error('起点经纬度必须成对填写，并在有效范围内');
+    }
+    if (Boolean(endLatStr.trim()) !== Boolean(endLngStr.trim()) ||
+        ((endLatStr.trim() || endLngStr.trim()) &&
+          (!endAnchor || Math.abs(endAnchor[0]) > 90 || Math.abs(endAnchor[1]) > 180))) {
+      throw new Error('终点经纬度必须成对填写，并使用高德 GCJ-02 坐标');
+    }
     const st = Number(sportType);
     const body: Record<string, unknown> = {
       distance: distKm,
@@ -1450,7 +1457,7 @@ export function RunStudioPage() {
             <div className="grid grid-cols-2 gap-2">
               <div>
                 <label className="mb-1 block text-[11px] text-[var(--muted)]">
-                  终点纬度（可选，留空=回起点）
+                  终点纬度（高德 GCJ-02，可选）
                 </label>
                 <input
                   type="number"
@@ -1462,7 +1469,7 @@ export function RunStudioPage() {
                 />
               </div>
               <div>
-                <label className="mb-1 block text-[11px] text-[var(--muted)]">终点经度（可选）</label>
+                <label className="mb-1 block text-[11px] text-[var(--muted)]">终点经度（高德 GCJ-02，可选）</label>
                 <input
                   type="number"
                   step="0.000001"

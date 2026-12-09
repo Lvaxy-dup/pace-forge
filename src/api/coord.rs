@@ -106,9 +106,62 @@ pub fn bd09_to_wgs84(bd_lat: f64, bd_lng: f64) -> (f64, f64) {
     (g_lat - (d_lat - g_lat), g_lng - (d_lng - g_lng))
 }
 
+/// 把内部 BD-09 查询范围转换为 OSM 的 WGS84 范围。
+///
+/// 边界按网格采样，不能只转换西南、东北两点后假定经纬度偏移恒定。
+#[must_use]
+pub fn bd09_bounds_to_wgs84(bounds: (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
+    let (south, west, north, east) = bounds;
+    let mut out = (
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for row in 0..=4 {
+        for col in 0..=4 {
+            let lat = south + (north - south) * f64::from(row) / 4.0;
+            let lng = west + (east - west) * f64::from(col) / 4.0;
+            let (lat, lng) = bd09_to_wgs84(lat, lng);
+            out.0 = out.0.min(lat);
+            out.1 = out.1.min(lng);
+            out.2 = out.2.max(lat);
+            out.3 = out.3.max(lng);
+        }
+    }
+    // 留出逆变换数值误差的余量（约 3 米）。
+    let lat_pad = 3.0 / crate::track::geo::m_per_deg_lat(south);
+    let lng_pad = 3.0 / crate::track::geo::m_per_deg_lng(south);
+    (
+        out.0 - lat_pad,
+        out.1 - lng_pad,
+        out.2 + lat_pad,
+        out.3 + lng_pad,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn osm_query_bounds_enclose_converted_boundary() {
+        for center in [(34.221_526, 117.200_922), (30.5, 104.0), (39.9, 116.4)] {
+            let bd = gcj02_to_bd09(center.0, center.1);
+            let b = (bd.0 - 0.006, bd.1 - 0.006, bd.0 + 0.006, bd.1 + 0.006);
+            let w = bd09_bounds_to_wgs84(b);
+            for row in 0..=40 {
+                for col in 0..=40 {
+                    let p = bd09_to_wgs84(
+                        b.0 + (b.2 - b.0) * f64::from(row) / 40.,
+                        b.1 + (b.3 - b.1) * f64::from(col) / 40.,
+                    );
+                    assert!(p.0 >= w.0 && p.0 <= w.2 && p.1 >= w.1 && p.1 <= w.3);
+                }
+            }
+            assert!(crate::track::geo::distance(bd, bd09_to_wgs84(bd.0, bd.1)) > 100.);
+        }
+    }
 
     /// 天安门：WGS84 → GCJ02 → BD09 的已知偏移量级。
     #[test]

@@ -188,6 +188,16 @@ pub struct RoadNet {
 }
 
 impl RoadNet {
+    /// 将 OSM 返回的 WGS84 路段转换到规划器的 BD-09；瓦片路网不能重复调用。
+    #[must_use]
+    pub fn into_bd09(mut self) -> Self {
+        for segment in &mut self.segments {
+            for point in &mut segment.points {
+                *point = crate::api::coord::wgs84_to_bd09(point.0, point.1);
+            }
+        }
+        self
+    }
     /// 一段路都没拉到。
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -201,27 +211,34 @@ impl RoadNet {
     /// 退回几何规划。
     #[must_use]
     pub fn clip_to_fence(&self, fence: &[(f64, f64)]) -> RoadNet {
-        use super::fence_route::contains;
         let mut segments = Vec::new();
-        for seg in &self.segments {
-            // 把连续的「在围栏内」的点切成独立段
-            let mut cur: Vec<(f64, f64)> = Vec::new();
-            for &p in &seg.points {
-                if contains(fence, p.0, p.1) {
-                    cur.push(p);
-                } else if cur.len() >= 2 {
-                    segments.push(RoadSegment {
-                        points: std::mem::take(&mut cur),
-                        kind: seg.kind.clone(),
-                    });
-                } else {
-                    cur.clear();
+        for segment in &self.segments {
+            let mut current: Vec<(f64, f64)> = Vec::new();
+            for pair in segment.points.windows(2) {
+                let clipped = super::constraints::clip_segment(pair[0], pair[1], fence);
+                for (a, b) in clipped {
+                    if current.last().is_some_and(|last| distance(*last, a) > 0.01) {
+                        if current.len() >= 2 {
+                            segments.push(RoadSegment {
+                                points: std::mem::take(&mut current),
+                                kind: segment.kind.clone(),
+                            });
+                        } else {
+                            current.clear();
+                        }
+                    }
+                    if current.is_empty() {
+                        current.push(a);
+                    }
+                    if distance(a, b) > 0.001 {
+                        current.push(b);
+                    }
                 }
             }
-            if cur.len() >= 2 {
+            if current.len() >= 2 {
                 segments.push(RoadSegment {
-                    points: cur,
-                    kind: seg.kind.clone(),
+                    points: current,
+                    kind: segment.kind.clone(),
                 });
             }
         }
@@ -324,6 +341,54 @@ pub fn fetch(bbox: (f64, f64, f64, f64)) -> Result<RoadNet, Error> {
     };
     cache_put(bbox, &net);
     Ok(net)
+}
+
+/// 用内部 BD-09 范围查询 OSM，并返回 BD-09 路网。
+///
+/// # Errors
+/// 网络、响应或查询范围无效时返回错误。
+pub fn fetch_bd09(bounds: (f64, f64, f64, f64)) -> Result<RoadNet, Error> {
+    fetch(crate::api::coord::bd09_bounds_to_wgs84(bounds)).map(RoadNet::into_bd09)
+}
+
+fn polygons_to_bd09(polys: Vec<Vec<(f64, f64)>>) -> Vec<Vec<(f64, f64)>> {
+    polys
+        .into_iter()
+        .map(|poly| {
+            poly.into_iter()
+                .map(|p| crate::api::coord::wgs84_to_bd09(p.0, p.1))
+                .collect()
+        })
+        .collect()
+}
+
+/// 用 BD-09 范围查询建筑，返回 BD-09 轮廓。
+///
+/// # Errors
+/// 网络或响应异常时返回错误。
+pub fn fetch_buildings_bd09(bounds: (f64, f64, f64, f64)) -> Result<Vec<Vec<(f64, f64)>>, Error> {
+    fetch_buildings(crate::api::coord::bd09_bounds_to_wgs84(bounds)).map(polygons_to_bd09)
+}
+
+/// 用 BD-09 范围查询水体，返回 BD-09 轮廓。
+///
+/// # Errors
+/// 网络或响应异常时返回错误。
+pub fn fetch_water_bd09(bounds: (f64, f64, f64, f64)) -> Result<Vec<Vec<(f64, f64)>>, Error> {
+    fetch_water(crate::api::coord::bd09_bounds_to_wgs84(bounds)).map(polygons_to_bd09)
+}
+
+/// 读取地图保存的 GCJ-02 禁区，并在进入规划器时统一转成 BD-09。
+#[must_use]
+pub fn load_local_blockers_bd09() -> Vec<Vec<(f64, f64)>> {
+    load_local_blockers()
+        .into_iter()
+        .map(|poly| {
+            poly.into_iter()
+                .map(|p| crate::api::coord::gcj02_to_bd09(p.0, p.1))
+                .collect()
+        })
+        .collect()
 }
 
 /// 本地文件缓存路径，按 bbox 保留 3 位小数（约 100m 精度）。
@@ -453,13 +518,18 @@ pub fn fetch_water(bbox: (f64, f64, f64, f64)) -> Result<Vec<Vec<(f64, f64)>>, E
 /// 存一个文件，所有账号、所有之后的规划都用它。
 #[must_use]
 pub fn load_local_blockers() -> Vec<Vec<(f64, f64)>> {
-    load_local_blockers_in(&home_dir())
+    load_local_blockers_at(&crate::api::session::data_dir().join("blockers.json"))
 }
 
 /// 同上，但 HOME 基目录由调用方指定（测试注入隔离目录用）。
+#[cfg(test)]
 fn load_local_blockers_in(base: &std::path::Path) -> Vec<Vec<(f64, f64)>> {
     let path = blockers_path_in(base);
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    load_local_blockers_at(&path)
+}
+
+fn load_local_blockers_at(path: &std::path::Path) -> Vec<Vec<(f64, f64)>> {
+    let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
     let Ok(v) = serde_json::from_str::<Value>(&text) else {
@@ -491,24 +561,33 @@ fn load_local_blockers_in(base: &std::path::Path) -> Vec<Vec<(f64, f64)>> {
 /// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
 /// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn save_local_blockers(polys: &[Vec<(f64, f64)>]) -> Result<(), Error> {
-    save_local_blockers_in(&home_dir(), polys)
+    save_local_blockers_at(
+        &crate::api::session::data_dir().join("blockers.json"),
+        polys,
+    )
 }
 
 /// 同上，但 HOME 基目录由调用方指定。
 ///
 /// 首次运行（`~/.pace-forge/` 还不存在）时由 `write_file_private` 建目录。
+#[cfg(test)]
 fn save_local_blockers_in(base: &std::path::Path, polys: &[Vec<(f64, f64)>]) -> Result<(), Error> {
     let path = blockers_path_in(base);
+    save_local_blockers_at(&path, polys)
+}
+
+fn save_local_blockers_at(path: &std::path::Path, polys: &[Vec<(f64, f64)>]) -> Result<(), Error> {
     let body = serde_json::json!({
         "polys": polys
             .iter()
             .map(|p| p.iter().map(|q| vec![q.0, q.1]).collect::<Vec<_>>())
             .collect::<Vec<_>>()
     });
-    crate::api::session::write_file_private(&path, body.to_string().as_bytes())
+    crate::api::session::write_file_private(path, body.to_string().as_bytes())
         .map_err(|e| ErrorKind::client(format!("写文件失败: {e}")))
 }
 
+#[cfg(test)]
 fn blockers_path_in(base: &std::path::Path) -> std::path::PathBuf {
     crate::api::session::data_dir_in(base).join("blockers.json")
 }
@@ -846,13 +925,20 @@ pub fn route_on_roads_with(
         }
 
         // 接上这一段
-        for &p in pts.iter().skip(1) {
+        for &p in &pts {
             #[expect(
                 clippy::unwrap_used,
                 reason = "non-empty is guaranteed by the guard above"
             )]
             let d = distance(*points.last().unwrap(), p);
+            if d < 0.001 {
+                continue;
+            }
             if total + d > want_m {
+                let last = *points.last().unwrap();
+                let t = (want_m - total) / d;
+                points.push((last.0 + (p.0 - last.0) * t, last.1 + (p.1 - last.1) * t));
+                total = want_m;
                 break;
             }
             points.push(p);
@@ -952,6 +1038,88 @@ pub fn bbox_of(points: &[(f64, f64)], pad_m: f64) -> (f64, f64, f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn osm_roads_and_buildings_share_bd09_before_clipping() {
+        let p = (30.0, 104.0);
+        let q = (30.001, 104.001);
+        let net = RoadNet {
+            segments: vec![RoadSegment {
+                points: vec![p, q],
+                kind: "footway".into(),
+            }],
+            ..Default::default()
+        }
+        .into_bd09();
+        let buildings = polygons_to_bd09(vec![vec![p, q, (30.0, 104.001)]]);
+        let expected = crate::api::coord::wgs84_to_bd09(p.0, p.1);
+        assert_eq!(net.segments[0].points[0], expected);
+        assert_eq!(buildings[0][0], expected);
+        let fence = buildings[0].clone();
+        assert!(!net.clip_to_fence(&fence).is_empty());
+    }
+
+    #[test]
+    fn road_clipping_splits_concave_fence_shortcut() {
+        let fence = vec![
+            (30., 104.),
+            (30., 104.003),
+            (30.003, 104.003),
+            (30.003, 104.002),
+            (30.001, 104.002),
+            (30.001, 104.001),
+            (30.003, 104.001),
+            (30.003, 104.),
+        ];
+        let net = RoadNet {
+            segments: vec![RoadSegment {
+                points: vec![(30.002, 103.999), (30.002, 104.004)],
+                kind: "path".into(),
+            }],
+            ..Default::default()
+        };
+        let clipped = net.clip_to_fence(&fence);
+        assert_eq!(clipped.segments.len(), 2);
+        let c = super::super::constraints::RouteConstraints {
+            fence,
+            ..Default::default()
+        };
+        for seg in clipped.segments {
+            for pair in seg.points.windows(2) {
+                assert!(c.allows_segment(pair[0], pair[1]));
+            }
+        }
+    }
+
+    #[test]
+    fn road_last_edge_is_truncated_at_remaining_distance() {
+        let a = (30., 104.);
+        let b = (30., 104. + 200. / m_per_deg_lng(30.));
+        let net = RoadNet {
+            segments: vec![RoadSegment {
+                points: vec![a, b],
+                kind: "path".into(),
+            }],
+            ..Default::default()
+        };
+        let route = route_on_roads_with(&net, a, &[], 150., 1, 250.).unwrap();
+        assert!((route.length_m - 150.).abs() < 0.01);
+    }
+
+    #[test]
+    fn local_blockers_use_configured_data_dir_and_convert_once() {
+        let t = TestDir::new("blocker-data-dir");
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = t.data().to_string_lossy().into_owned();
+        let _guard = crate::config::Guard::replace(cfg);
+        let raw = vec![vec![(20., 100.), (20., 100.001), (20.001, 100.001)]];
+        save_local_blockers(&raw).unwrap();
+        assert!(t.data().join("blockers.json").exists());
+        assert_eq!(load_local_blockers(), raw);
+        let bd = load_local_blockers_bd09();
+        assert_eq!(bd[0][0], crate::api::coord::gcj02_to_bd09(20., 100.));
+        assert!(distance(bd[0][0], raw[0][0]) > 100.);
+    }
 
     /// 冷却窗口：失败后 10 分钟内不再打 Overpass，过了窗口重新允许。
     #[test]

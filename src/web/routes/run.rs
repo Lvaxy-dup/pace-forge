@@ -67,6 +67,9 @@ pub(crate) fn handle_plan(
     body: &serde_json::Value,
 ) -> Result<(), Error> {
     let f = PlanForm::parse(body);
+    if let Err(error) = f.validate_coordinates() {
+        return json_err_kind(request, &error);
+    }
     let distance_km = f.distance_km();
     let duration_min = f.duration_min();
     // 0 或缺失都表示「没指定」，交给模型按配速推算。
@@ -263,11 +266,9 @@ fn respond_online(
         .collect();
 
     let passed = cps.iter().filter(|c| c["passed"] == true).count();
-    let step = (o.track.len() / 300).max(1);
     let coords: Vec<Value> = o
         .track
         .iter()
-        .step_by(step)
         // 底图是高德（GCJ-02 网格），轨迹点也要转过去才和瓦片对齐
         .map(|t| {
             let (gl, go) = crate::api::coord::bd09_to_gcj02(t.lat, t.lon);
@@ -374,7 +375,10 @@ fn respond_local(
     // 而以你填的坐标当圆心。真正提交时走的是 `try_stadium_track`——拿打卡点
     // 反推场心、尺寸、朝向。两者不是同一条线，所以离线预览只能当「大概长这
     // 样」看；要看真轨迹得连上服务端（在线模式会跑一次 dry_run）。
-    let (xy, _planner_len) = if mode == "stadium" {
+    let (xy, _planner_len) = if let Some(path) = custom_path_bd09(f) {
+        let length = crate::track::geo::path_length(&path);
+        (path, length)
+    } else if mode == "stadium" && parse_end(f).is_none() {
         let spec = crate::track::StadiumSpec::new(lat, lng).with_lane(lane);
         let lap = crate::track::lap_length(lane);
         let laps = (total_m / lap).max(0.5);
@@ -394,7 +398,7 @@ fn respond_local(
             // （1.93km/406 点、1.81km/375 点、2.04km/419 点），
             // 改成 10m 点数就只剩一半，反而和真机对不上。
             sample_step_m: 5.0,
-            end: None,
+            end: parse_end(f),
         };
         use rand::SeedableRng;
         let mut rng =
@@ -407,6 +411,17 @@ fn respond_local(
         (pts, t.actual_length_m)
     };
 
+    let constraints = crate::track::constraints::RouteConstraints {
+        blockers: crate::track::roadnet::load_local_blockers_bd09(),
+        start: Some((lat, lng)),
+        end: Some(parse_end(f).unwrap_or((lat, lng))),
+        ..Default::default()
+    };
+    let xy = match constraints.repair(&xy, 5.0) {
+        Ok(path) => path,
+        Err(error) => return json_err_kind(request, &error),
+    };
+
     // ── 上报采样：等时间 5 秒（真机节奏）──
     //
     // 以前是「按 5m 密采样出点 → 由速度反推时间戳」，同一条 1683m/555s 的
@@ -417,18 +432,34 @@ fn respond_local(
     // 所以没有点位可对齐（带点位的支路在 `flow::dry_run`）。
     let cp_pairs: Vec<(f64, f64)> = Vec::new();
     let times = crate::track::sample_times(total_sec, start_ms, crate::track::SAMPLE_INTERVAL_SEC);
-    let track_points: Vec<crate::track::TrackPoint> = crate::track::sample_by_time(
+    let mut track_points: Vec<crate::track::TrackPoint> = crate::track::sample_by_time(
         &xy,
         &times,
         crate::number::i64_to_u64(start_ms).unwrap_or(0),
         &crate::track::KinParams::default(),
         1.0,
         8.0,
-        &[],
+        &constraints.blockers,
         &cp_pairs,
     );
     if track_points.len() < 2 {
         return json_err(request, "时间戳生成失败");
+    }
+    track_points[0].lat = lat;
+    track_points[0].lon = lng;
+    let end = constraints.end.unwrap_or((lat, lng));
+    if let Some(last) = track_points.last_mut() {
+        last.lat = end.0;
+        last.lon = end.1;
+    }
+    let sampled: Vec<_> = track_points.iter().map(|p| (p.lat, p.lon)).collect();
+    let safe = match constraints.repair_samples(&sampled, &[]) {
+        Ok(path) => path,
+        Err(error) => return json_err_kind(request, &error),
+    };
+    for (point, (lat, lon)) in track_points.iter_mut().zip(safe) {
+        point.lat = lat;
+        point.lon = lon;
     }
     let real_len = crate::track::geo::path_length(
         &track_points
@@ -509,13 +540,14 @@ fn respond_local(
         actual_length_m: real_len as f64,
     };
 
-    // 轨迹点抽稀给前端画图（全量 400+ 点没必要都传）
-    let step = (track.points.len() / 200).max(1);
+    // 高德底图接收 GCJ-02；保留首尾，避免抽稀把固定终点丢掉。
     let coords: Vec<serde_json::Value> = track
         .points
         .iter()
-        .step_by(step)
-        .map(|p| json!([p.lat, p.lon]))
+        .map(|p| {
+            let (lat, lng) = crate::api::coord::bd09_to_gcj02(p.lat, p.lon);
+            json!([lat, lng])
+        })
         .collect();
 
     let bucket_count = (total_sec / 10).max(1);
@@ -601,6 +633,9 @@ pub(crate) fn handle_run(
     body: &Value,
 ) -> Result<(), Error> {
     let f = PlanForm::parse(body);
+    if let Err(error) = f.validate_coordinates() {
+        return json_err_kind(request, &error);
+    }
     let distance_km = f.distance_km();
     let duration_min = f.duration_min();
     let center_in = f.center();

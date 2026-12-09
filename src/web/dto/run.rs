@@ -68,6 +68,36 @@ pub(crate) struct PlanForm {
 }
 
 impl PlanForm {
+    /// 坐标必须成对且有效；不能把半个或非法终点静默当作闭环。
+    pub(crate) fn validate_coordinates(&self) -> Result<(), crate::error::Error> {
+        use crate::error::ErrorKind;
+        for (label, lat, lng) in [
+            ("起点", self.lat, self.lng),
+            ("终点", self.end_lat, self.end_lng),
+        ] {
+            match (lat, lng) {
+                (None, None) => {}
+                (Some(la), Some(ln)) => {
+                    if label == "终点" && la == 0.0 && ln == 0.0 {
+                        continue;
+                    }
+                    if !(-90.0..=90.0).contains(&la)
+                        || !(-180.0..=180.0).contains(&ln)
+                        || (la.abs() < 1e-9 && ln.abs() < 1e-9)
+                    {
+                        return Err(ErrorKind::fence(format!("{label}经纬度无效，请检查坐标")));
+                    }
+                }
+                _ => {
+                    return Err(ErrorKind::fence(format!(
+                        "{label}纬度和经度必须同时填写或同时留空"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// 从请求体解析。宽松反序列化不会失败，真失败（理论上不会）就当全空。
     pub(crate) fn parse(body: &Value) -> Self {
         serde_json::from_value(body.clone()).unwrap_or_default()
@@ -183,4 +213,29 @@ where
         })
         .collect();
     Ok((pts.len() >= 2).then_some(pts))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn rejects_partial_or_invalid_anchors() {
+        for body in [
+            json!({"lat":30}),
+            json!({"endLng":104}),
+            json!({"endLat":91,"endLng":104}),
+            json!({"lat":0,"lng":0}),
+        ] {
+            assert!(PlanForm::parse(&body).validate_coordinates().is_err());
+        }
+        for body in [
+            json!({}),
+            json!({"lat":30,"lng":104}),
+            json!({"endLat":0,"endLng":0}),
+        ] {
+            assert!(PlanForm::parse(&body).validate_coordinates().is_ok());
+        }
+    }
 }

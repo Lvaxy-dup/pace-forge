@@ -114,6 +114,7 @@ export interface FenceItem {
   name: string;
   ring: [number, number][];
   ringGcj?: [number, number][];
+  anchorGcj?: [number, number] | null;
   allPolygonsGcj?: [number, number][][];
   fallback?: boolean;
   distance?: number;

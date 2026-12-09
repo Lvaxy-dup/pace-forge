@@ -336,43 +336,29 @@ pub fn plan(req: &PlanRequest, rng: &mut impl RngExt) -> Result<PlanResult, Erro
         }
     }
 
-    // 建筑/禁区避让。OSM 在国内校园基本没有建筑轮廓，Web 上可以人工圈，
-    // 存成 blockers.json；这里对所有走 planner 的路径（Web 预览、CLI、兜底）
-    // 统一生效，跟 flow::build 里那条路保持一致。
-    let blockers = crate::track::roadnet::load_local_blockers();
-    let (mut flat, times) = if blockers.is_empty() || flat.len() < 3 {
-        (flat, times)
-    } else {
-        let before_len = crate::track::geo::path_length(&flat);
-        let avoided = crate::track::fence_route::avoid_blockers(&flat, &blockers, 3.0);
-        // 注意：避让可能只挪点、不插点，长度不变。用坐标比较，不能用长度
-        // 判断（用长度会把「推出楼体」的结果整个丢掉，线照样穿墙）。
-        if avoided == flat {
-            (flat, times)
-        } else {
-            // 绕行会插点，时间戳按比例摊回去，保证总时长不变
-            let after_len = crate::track::geo::path_length(&avoided);
-            let n = avoided.len();
-            let span = times.last().copied().unwrap_or(0) - times.first().copied().unwrap_or(0);
-            let t0 = times.first().copied().unwrap_or(0);
-            let times: Vec<i64> = (0..n)
-                .map(|i| t0 + span * i as i64 / (n.max(2) - 1) as i64)
-                .collect();
-            let _ = (before_len, after_len);
-            (avoided, times)
-        }
+    // 所有后处理完成后，按完整线段检查建筑避让，不能只挪动采样点。
+    let constraints = super::constraints::RouteConstraints {
+        blockers: super::roadnet::load_local_blockers_bd09(),
+        start: Some(start),
+        end: req.end,
+        ..Default::default()
     };
-
-    // 最后再钉一次终点。
-    //
-    // 上面第 6 步的 `avoid_blockers` 会**插点**（绕楼），插完末点就不再是
-    // 我们 push 进去的终点了——实测偏出去 565m，App 里看就是「没跑到终点」。
-    // 放在这里（所有后处理之后、转 TrackPoint 之前）才真正锁得住。
-    if let Some(e) = req.end
-        && let Some(last) = flat.last_mut()
+    if cps
+        .iter()
+        .any(|cp| !constraints.allows_point((cp.lat, cp.lng)))
     {
-        *last = e;
+        return Err(ErrorKind::fence(
+            "必经点落在建筑/禁区内，请核对禁区标注".into(),
+        ));
     }
+    if constraints.validate(&flat).is_err() {
+        flat = constraints.repair(&flat, req.sample_step_m)?;
+    }
+    let times = if times.len() == flat.len() {
+        times
+    } else {
+        assign_times(flat.len(), req.start_ms, req.total_sec)
+    };
 
     let points: Vec<TrackPoint> = flat
         .iter()

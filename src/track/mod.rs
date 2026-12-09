@@ -41,6 +41,7 @@
 
 pub mod biomech;
 pub mod buckets;
+pub mod constraints;
 pub mod detect;
 pub mod fence_route;
 pub mod geo;

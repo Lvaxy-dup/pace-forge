@@ -361,7 +361,16 @@ pub fn fetch_points_cached_at(
     run_area_id: Option<&str>,
     fallback_distance_m: Option<i64>,
 ) -> Result<PointsContext, Error> {
-    let key = |d: i64| format!("{}:{lat:.4},{lng:.4}:d{d}", run_area_id.unwrap_or("-"));
+    let key = |d: i64| {
+        cache_key(
+            client.creds.uid.as_deref(),
+            client.creds.unid.as_deref(),
+            run_area_id,
+            lat,
+            lng,
+            d,
+        )
+    };
     let read = |k: &str| -> Option<PointsContext> {
         CACHE
             .lock()
@@ -408,7 +417,20 @@ pub fn clear_cache() {
     }
 }
 
-/// 把点位转成 GCJ-02（OSM 路网对齐用）。
+fn cache_key(
+    uid: Option<&str>,
+    unid: Option<&str>,
+    area: Option<&str>,
+    lat: f64,
+    lng: f64,
+    distance: i64,
+) -> String {
+    // 结构化编码账号/学校，防止同位置切账号时读到别人的点位集合。
+    serde_json::to_string(&(uid, unid, area, format!("{lat:.4},{lng:.4}"), distance))
+        .unwrap_or_default()
+}
+
+/// 把点位转成 GCJ-02（高德地图展示用，OSM 原始数据为 WGS84）。
 #[must_use]
 pub fn to_gcj(points: &[(f64, f64)]) -> Vec<(f64, f64)> {
     points
@@ -435,6 +457,62 @@ pub fn span_m(points: &[(f64, f64)]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn point_cache_isolates_account_school_and_anchor() {
+        let key = cache_key(
+            Some("account-a"),
+            Some("school-a"),
+            Some("1"),
+            30.,
+            104.,
+            2000,
+        );
+        for other in [
+            cache_key(
+                Some("account-b"),
+                Some("school-a"),
+                Some("1"),
+                30.,
+                104.,
+                2000,
+            ),
+            cache_key(
+                Some("account-a"),
+                Some("school-b"),
+                Some("1"),
+                30.,
+                104.,
+                2000,
+            ),
+            cache_key(
+                Some("account-a"),
+                Some("school-a"),
+                Some("2"),
+                30.,
+                104.,
+                2000,
+            ),
+            cache_key(
+                Some("account-a"),
+                Some("school-a"),
+                Some("1"),
+                30.001,
+                104.,
+                2000,
+            ),
+            cache_key(
+                Some("account-a"),
+                Some("school-a"),
+                Some("1"),
+                30.,
+                104.,
+                3000,
+            ),
+        ] {
+            assert_ne!(key, other);
+        }
+    }
 
     /// 换围栏再换回来，缓存不能互相顶掉。
     ///

@@ -231,18 +231,10 @@ pub fn fetch_fences(client: &Client) -> Result<Vec<Fence>, Error> {
 /// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
 /// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn center_from_fences(fences: &[Fence]) -> Result<(f64, f64), Error> {
-    let ring = match fences.first() {
-        Some(f) if f.ring.len() >= 3 => &f.ring,
-        _ => {
-            return Err(ErrorKind::fence(
-                "服务端未配置围栏（geoFences=null）：请同时设置 PACE_CENTER_LAT 和 PACE_CENTER_LNG 指定校区锚点"
-                    .to_string(),
-            ))
-        }
-    };
-    let n = ring.len() as f64;
-    let s = ring.iter().fold((0.0, 0.0), |a, q| (a.0 + q.0, a.1 + q.1));
-    Ok((s.0 / n, s.1 / n))
+    fences.iter().find_map(|f| crate::track::constraints::interior_anchor(&f.ring))
+        .ok_or_else(|| ErrorKind::fence(
+            "服务端未配置围栏（geoFences=null）：请同时设置 PACE_CENTER_LAT 和 PACE_CENTER_LNG 指定校区锚点".into()
+        ))
 }
 
 /// 围栏锚点：配置 `run.center_lat` / `run.center_lng`（env

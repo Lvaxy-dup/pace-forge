@@ -52,18 +52,10 @@ pub(crate) fn handle_points(
             let (ba, bo) = crate::api::coord::gcj02_to_bd09(a, b);
             (ba, bo, "query".to_string())
         }
-        _ => {
-            let Some(f) = fences.iter().find(|f| f.ring.len() >= 3) else {
-                return json_err(
-                    request,
-                    "拿不到校区围栏，也没有给锚点：请在「纬度/经度」里填学校坐标再查",
-                );
-            };
-            let n = f.ring.len() as f64;
-            let a = f.ring.iter().map(|p| p.0).sum::<f64>() / n;
-            let b = f.ring.iter().map(|p| p.1).sum::<f64>() / n;
-            (a, b, format!("围栏「{}」质心", f.name))
-        }
+        _ => match crate::api::fence::center_from_fences(&fences) {
+            Ok((a, b)) => (a, b, "围栏内部默认锚点".to_string()),
+            Err(error) => return json_err_kind(request, &error),
+        },
     };
 
     // 按锚点挑选命中的围栏，避免多校区学校总是回第一个围栏
@@ -197,11 +189,15 @@ pub(crate) fn handle_fences(
                             json!([gl, go])
                         })
                         .collect();
+                    let anchor_gcj = crate::api::fence::center_from_fences(std::slice::from_ref(f))
+                        .ok()
+                        .map(|(lat, lng)| crate::api::coord::bd09_to_gcj02(lat, lng));
                     json!({
                         "id": f.id,
                         "name": f.name,
                         "ring": f.ring,
                         "ringGcj": ring_gcj,
+                        "anchorGcj": anchor_gcj,
                     })
                 })
                 .collect();

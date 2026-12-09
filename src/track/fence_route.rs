@@ -89,7 +89,7 @@ fn polygon_area(poly: &[(f64, f64)]) -> f64 {
 /// 把多边形往内缩（沿质心方向按比例缩放）。
 ///
 /// 不是严格的 Minkowski 内缩，但对凸/近似凸的操场围栏足够用；不规则的凹多边形
-/// 会缩得偏多，保守方向是对的——宁可小一点也不越界。
+/// 的候选点仍可能越界，调用方必须再用实际围栏验证完整路线。
 #[must_use]
 pub fn shrink(poly: &[(f64, f64)], margin_m: f64) -> Vec<(f64, f64)> {
     if poly.len() < 3 {
@@ -882,11 +882,9 @@ pub fn add_wander(
 /// 沿围栏边界内缩跑。
 ///
 /// OSM 在多数校园里几乎是空的（实测某个校区整片只有 1 个 landuse 标签），
-/// 拿不到道路和水域，就没法判断哪里能走哪里是湖。但**围栏边界一定是可走的**
-/// ——学校圈地时边界就是围墙或道路。
-///
-/// 所以最稳的路线是贴着围栏内缩若干米跑圈：不会穿水、不会穿楼，形状也像
-/// 人绕着校园跑。里程不够就再来一圈。
+/// 拿不到道路和水域时，只能沿内缩边界生成候选路线。
+/// 围栏本身不代表道路；调用方仍须按完整线段验证围栏与已知建筑、水体约束。
+/// 里程不够继续绕圈，最后一段按剩余距离截断。
 ///
 /// # Errors
 ///
@@ -905,32 +903,33 @@ pub fn route_along_fence(
         return Err(ErrorKind::fence("目标里程必须为正".into()));
     }
     let ring = shrink(fence, inset_m);
-    let one_lap = path_len(&ring);
+    let one_lap = path_len(&ring) + distance(ring[ring.len() - 1], ring[0]);
     if one_lap < 20.0 {
         return Err(ErrorKind::fence(format!(
             "内缩后周长只有 {one_lap:.0}m，太短"
         )));
     }
 
-    // 圈数：想跑够里程，但不要超过 3 圈（再多就明显是机器绕圈了）
-    let laps = (want_m / one_lap).ceil().clamp(1.0, 3.0);
-    let mut points: Vec<(f64, f64)> = Vec::new();
+    if !want_m.is_finite() || want_m > 42_000.0 {
+        return Err(ErrorKind::fence("目标里程需在 0~42000m 之间".into()));
+    }
+    let laps = (want_m / one_lap).ceil().max(1.0) as usize;
+    let mut points = vec![ring[0]];
     let mut acc = 0.0;
-    for lap in 0..laps as usize {
-        let mut step = ring.clone();
-        // 偶数圈反向走，避免和上一圈完全重合
-        if lap % 2 == 1 {
-            step.reverse();
-        }
-        // 第一圈也要按目标截断——不然跑 1500m 的目标会走满整圈 3300m
-        let skip = usize::from(!points.is_empty());
-        for &p in step.iter().skip(skip) {
-            if acc >= want_m {
+    for _ in 0..laps {
+        for &p in ring.iter().skip(1).chain(std::iter::once(&ring[0])) {
+            let last = points[points.len() - 1];
+            let d = distance(last, p);
+            if d < 0.001 {
+                continue;
+            }
+            if acc + d >= want_m {
+                let t = (want_m - acc) / d;
+                points.push((last.0 + (p.0 - last.0) * t, last.1 + (p.1 - last.1) * t));
+                acc = want_m;
                 break;
             }
-            if let Some(&last) = points.last() {
-                acc += distance(last, p);
-            }
+            acc += d;
             points.push(p);
         }
         if acc >= want_m {
@@ -961,7 +960,7 @@ pub fn route_along_fence(
     Ok(FenceRoute {
         points,
         length_m,
-        lines: laps as usize,
+        lines: laps,
     })
 }
 
@@ -1429,6 +1428,24 @@ fn resample_plain(path: &[(f64, f64)], step_m: f64) -> Vec<(f64, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boundary_route_can_run_more_than_three_laps_without_overshooting() {
+        let ring = vec![
+            (30., 104.),
+            (30., 104.001),
+            (30.001, 104.001),
+            (30.001, 104.),
+        ];
+        for want in [150., 3000.] {
+            let route = route_along_fence(&ring, want, 10., &[]).unwrap();
+            assert!(
+                (route.length_m - want).abs() < 0.1,
+                "{} vs {want}",
+                route.length_m
+            );
+        }
+    }
 
     /// 一个 400m × 300m 的矩形围栏（约 12 公顷）。
     fn rect_fence() -> Vec<(f64, f64)> {

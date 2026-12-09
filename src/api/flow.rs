@@ -719,7 +719,7 @@ fn try_route_on_roads(
     let bbox = roadnet::bbox_of(fence, 80.0);
     log("[roads] 拉 OSM 路网…（单端点 10 秒超时）");
     let t0 = std::time::Instant::now();
-    let net = match roadnet::fetch(bbox) {
+    let net = match roadnet::fetch_bd09(bbox) {
         Ok(n) => n,
         Err(e) => {
             log(&format!("[roads] 拉路网失败（{e}），改用几何规划"));
@@ -1317,6 +1317,50 @@ fn stage_points(
 ///
 /// 这一段原来占 `dry_run` 500 行，分支判断（终点优先于操场、操场点位顺序闸、
 /// 手绘不缩放）都留在这里；`dry_run` 只拿到结果，不再看过程。
+fn collect_route_blockers(
+    p: &RunParams,
+    fence: &[(f64, f64)],
+    cps: &[Checkpoint],
+    log: &mut Log,
+) -> Vec<Vec<(f64, f64)>> {
+    let mut blockers = crate::track::roadnet::load_local_blockers_bd09();
+    if !p.prefer_roads {
+        log(&format!(
+            "[block] 使用 {} 块本地禁区（已转 BD-09）",
+            blockers.len()
+        ));
+        return blockers;
+    }
+    let mut bounds_points = fence.to_vec();
+    bounds_points.push((p.center_lat, p.center_lng));
+    bounds_points.extend(cps.iter().map(|cp| (cp.lat, cp.lng)));
+    bounds_points.extend(p.end);
+    if let Some(custom) = &p.custom_path {
+        bounds_points.extend_from_slice(custom);
+    }
+    let pad = if fence.is_empty() && p.custom_path.is_none() {
+        p.distance_m / (2.0 * std::f64::consts::PI) + 80.0
+    } else {
+        80.0
+    };
+    let bounds = crate::track::roadnet::bbox_of(&bounds_points, pad);
+    for (name, fetched) in [
+        ("建筑", crate::track::roadnet::fetch_buildings_bd09(bounds)),
+        ("水体", crate::track::roadnet::fetch_water_bd09(bounds)),
+    ] {
+        match fetched {
+            Ok(polys) => {
+                log(&format!("[block] {name} {} 块（BD-09）", polys.len()));
+                blockers.extend(polys);
+            }
+            Err(error) => log(&format!(
+                "[block] {name}数据不可用：{error}；本次只保证避让已知禁区"
+            )),
+        }
+    }
+    blockers
+}
+
 fn plan_stage(
     p: &RunParams,
     pt: &PointsContext,
@@ -1342,24 +1386,57 @@ fn plan_stage(
         .collect();
     // 有围栏就在围栏内铺路：早先不管围栏形状，按中心点画固定半径的圆，
     // 围栏一大轨迹就有一半在外面，服务端判越界，整条记录作废（距离 0.00km）。
-    let fence_ring: Vec<(f64, f64)> = pick
-        .as_ref()
-        .map(|k| {
-            // 多个多边形取最大的那块，避免拼成跨越围栏的直线
-            k.selected
-                .polygons
-                .iter()
-                .max_by(|a, b| a.len().cmp(&b.len()))
-                .cloned()
-                .unwrap_or_default()
-        })
-        .unwrap_or_default();
+    let start = (p.center_lat, p.center_lng);
+    let fence_ring = match pick {
+        Some(pick) => pick
+            .selected
+            .polygons
+            .iter()
+            .find(|ring| crate::track::constraints::inside_or_boundary(ring, start))
+            .cloned()
+            .ok_or_else(|| ErrorKind::fence("起点不在所选围栏区域，请检查校区与坐标".into()))?,
+        None => Vec::new(),
+    };
+    let extra_fences: Vec<_> = pick.map_or_else(Vec::new, |pick| {
+        pick.selected
+            .polygons
+            .iter()
+            .filter(|ring| **ring != fence_ring)
+            .cloned()
+            .collect()
+    });
+    let all_boundary: Vec<_> = fence_ring
+        .iter()
+        .copied()
+        .chain(extra_fences.iter().flatten().copied())
+        .collect();
+    let blockers_used = collect_route_blockers(p, &all_boundary, &cps, log);
+    let constraints = crate::track::constraints::RouteConstraints {
+        fence: fence_ring.clone(),
+        extra_fences,
+        blockers: blockers_used.clone(),
+        start: Some(start),
+        end: Some(p.end.unwrap_or(start)),
+    };
+    if !constraints.allows_point(start) || !constraints.allows_point(p.end.unwrap_or(start)) {
+        return Err(ErrorKind::fence(
+            "起终点落在围栏外或建筑禁区内，请调整位置或核对地图标注".into(),
+        ));
+    }
+    for (i, point) in cps.iter().enumerate() {
+        if !constraints.allows_point((point.lat, point.lng)) {
+            return Err(ErrorKind::fence(format!(
+                "必经点 P{} 与围栏或建筑禁区冲突，请核对地图数据，无法同时满足的约束不会强行穿越",
+                i + 1
+            )));
+        }
+    }
 
     // 手绘轨迹优先。
     //
     // OSM 在该校区零建筑数据，「按序串点」只能靠弧线连点，必然从楼里穿过去。
     // 用户知道哪栋楼在哪，手画一条绕开的路线比任何算法都准，所以这里直接
-    // 采用，连围栏内缩和打卡点吸附都不做——点位已经在用户画的线上了。
+    // 采用原尺度；所有模式仍须通过末尾的围栏、建筑与起终点检查。
     // 记分跑优先尝试操场绕圈。`None` 表示打卡点外框不像操场（散在校园
     // 各处），自动回退到下面的路线规划——不是所有学校都绕操场跑。
     // 请求了操场却没成，必须让界面知道（`stadium_fallback`），否则用户以为
@@ -1414,13 +1491,12 @@ fn plan_stage(
     // `avoid_blockers` 的逐点推出能兜住；上报点变成 15m 一步之后，会出现
     // 「两端都在楼外、中间穿过楼」的弦，只能在这一层补点绕开。
     // 只有围栏支路会算这份（操场/手绘/无围栏都没有障碍数据）。
-    let mut blockers_used: Vec<Vec<(f64, f64)>> = Vec::new();
 
     // 实际走了哪条支路。请求里的 `run_mode` 只是「想走操场」，能不能真绕成
     // 操场还要看打卡点像不像操场（`try_stadium_track` 会拒），所以界面必须
     // 显示**实际**结果，否则用户只知道「我选了操场」，不知道退回了路线规划。
     let mut track_mode: &'static str = "route";
-    let track = if let Some(custom) = p.custom_path.as_ref().filter(|v| v.len() >= 2) {
+    let mut track = if let Some(custom) = p.custom_path.as_ref().filter(|v| v.len() >= 2) {
         track_mode = "draw";
         log(&format!("[track] 采用手绘轨迹 {} 个控制点", custom.len()));
         // 不传 must：手绘的整条价值就是用户自己控制形状，把没画到的点位
@@ -1533,8 +1609,7 @@ fn plan_stage(
             actual_length_m: actual,
         }
     } else if fence_ring.len() >= 3 {
-        // 终点在下面的收尾处接（第 1265 行附近），不在这里改分支——
-        // 路网（OSM → 瓦片 → 几何三级）只接在这条路上，绕开它就没路网了。
+        // 路网（OSM → 瓦片 → 几何三级）共用起终点和官方必经点。
         log(&format!(
             "[track] 围栏内规划 {}m，{} 个必经点…",
             p.distance_m,
@@ -1546,23 +1621,15 @@ fn plan_stage(
         let _ = &mut rng;
 
         let must: Vec<(f64, f64)> = cps.iter().map(|c| (c.lat, c.lng)).collect();
-        // 路网规划的必经点里要带上终点：否则路网跑完还在边界上，收尾只能从
-        // 末端拉一条直线过去（实测 632m，既不在路上又容易被判跳变）。
-        // 终点只进**路网**的 must，不进 `resample_with_checkpoints` 的吸附列表——
-        // 它不是打卡点，不该被 15m 阈值拽动。
-        let mut route_must = must.clone();
-        if let Some(e) = p.end {
-            route_must.push(e);
-        }
-        // 路线优先级：
-        //   ① 沿围栏边界内缩跑——围墙边界一定是能走的路，绝不会落在湖面
-        //      或楼里；形状也像人绕着校园跑。
-        //   ② 几何蛇形填充——边界周长不够或内缩失败时的兜底。
-        //
-        // 之前只有 ②，纯几何不看地形，轨迹直接从水面划过去。
-        // 服务端判「按顺序通过所有点位」用的是点位数组顺序，那个顺序不是
-        // 地理上的环形顺序（实测是锯齿）。所以骨架必须按数组顺序穿点，
-        // 绕圈再漂亮也没用——顺序错一条记录就废。
+        // 起终点与官方点位分开：路网骨架从设定起点出发，最后回到起点或指定终点。
+        let mut route_must = vec![start];
+        route_must.extend_from_slice(&must);
+        route_must.push(p.end.unwrap_or(start));
+        let mut geometry_must = vec![start];
+        geometry_must.extend_from_slice(&must);
+        // 几何串点会先闭环，给指定终点的安全连接预留长度。
+        let tail_m = p.end.map_or(0.0, |end| crate::track::distance(start, end));
+        let geometry_want_m = (p.distance_m - tail_m).max(p.sample_step_m * 2.0);
         let seed = if p.seed != 0 { p.seed } else { start_ms as u64 };
 
         // 优先走真实道路。OSM 在部分校区完全没有数据（实测某校整个 bbox
@@ -1573,66 +1640,7 @@ fn plan_stage(
         // 纯几何模式（`prefer_roads=false`）：网络连不上 OSM / 瓦片时，
         // 这一步要白等三次超时才拿不到任何东西。用户明确不要路网，就只读
         // 本地标注禁区，形状与「Overpass 失败后」完全一致。
-        let blockers: Vec<Vec<(f64, f64)>> = if p.prefer_roads {
-            let bbox = crate::track::roadnet::bbox_of(&fence_ring, 60.0);
-            log("[block] 查 OSM 建筑/水体轮廓…");
-            let mut v: Vec<Vec<(f64, f64)>> = Vec::new();
-            // **三套坐标系必须归一到 BD-09 才能放进同一个几何判断。**
-            // 这里原来是直接 `v.extend(...)`，把三种坐标混在一个平面上：
-            //   OSM 建筑/水体   ← Overpass，WGS84（原始，无转换）
-            //   本地手绘禁区    ← 前端 Leaflet × 高德瓦片，GCJ-02
-            //   轨迹点/围栏环   ← fence.rs 已转成 BD-09
-            // 华南一带 GCJ-02 → BD-09 要偏 900 米以上（实测河源 950 m），
-            // 于是避让一直在执行，只是绕的是几百米外另一块地——看起来就是
-            // 「禁区完全没用，挪走也不变」。
-            let to_bd =
-                |poly: &Vec<(f64, f64)>, f: fn(f64, f64) -> (f64, f64)| -> Vec<(f64, f64)> {
-                    poly.iter().map(|&(la, ln)| f(la, ln)).collect()
-                };
-            match crate::track::roadnet::fetch_buildings(bbox) {
-                Ok(b) if !b.is_empty() => {
-                    log(&format!("[block] 建筑轮廓 {} 栋", b.len()));
-                    v.extend(b.iter().map(|p| to_bd(p, crate::api::coord::wgs84_to_bd09)));
-                }
-                Ok(_) => log("[block] 这一带没有建筑数据"),
-                Err(e) => log(&format!("[block] 建筑轮廓没拿到（{e}），本次不避让")),
-            }
-            if let Ok(w) = crate::track::roadnet::fetch_water(bbox)
-                && !w.is_empty()
-            {
-                log(&format!("[block] 水域 {} 片", w.len()));
-                v.extend(w.iter().map(|p| to_bd(p, crate::api::coord::wgs84_to_bd09)));
-            }
-            // 本地手绘禁区。OSM 在国内校园基本是空白（实测某校区整个 bbox
-            // 只有 15 个 way、76 个 node，一栋楼都没有），Overpass 拿不到轮廓
-            // 时只能靠人自己在地图上圈。这份标注全账号共享，长期有效。
-            // 前端底图是高德瓦片，存下来的多边形是 GCJ-02，读取时转 BD-09。
-            let local = crate::track::roadnet::load_local_blockers();
-            if !local.is_empty() {
-                log(&format!("[block] 本地标注禁区 {} 块", local.len()));
-                v.extend(
-                    local
-                        .iter()
-                        .map(|p| to_bd(p, crate::api::coord::gcj02_to_bd09)),
-                );
-            }
-            v
-        } else {
-            log("[block] 纯几何模式：跳过 OSM 建筑/水体查询");
-            let local = crate::track::roadnet::load_local_blockers();
-            let v: Vec<Vec<(f64, f64)>> = local
-                .iter()
-                .map(|poly| {
-                    poly.iter()
-                        .map(|&(la, ln)| crate::api::coord::gcj02_to_bd09(la, ln))
-                        .collect()
-                })
-                .collect();
-            if !v.is_empty() {
-                log(&format!("[block] 本地标注禁区 {} 块", v.len()));
-            }
-            v
-        };
+        let blockers = &blockers_used;
 
         log(&format!(
             "[耗时] 建筑/水体 {:.1}s",
@@ -1642,17 +1650,14 @@ fn plan_stage(
 
         // 路网来源两级：OSM 优先（有真实道路等级和拓扑），拿不到再试高德
         // 瓦片。两级都失败才退回几何规划。
-        // 沿路/沿边界规划预留 3.5%（35~100m）余量，抵消后续圆角与 5 秒等时间采样
-        // 的弦长缩短，确保最终上报里程不低于目标。
-        let road_want_m = p.distance_m + (p.distance_m * 0.035).clamp(35.0, 100.0);
         let on_roads = if p.prefer_roads {
             match try_route_on_roads(
                 &fence_ring,
                 &route_must,
-                road_want_m,
+                p.distance_m,
                 seed,
                 &mut *log,
-                p.end.is_some(),
+                true,
             ) {
                 Some(r) => Some(r),
                 None => try_route_on_tiles(
@@ -1661,7 +1666,7 @@ fn plan_stage(
                     p.distance_m,
                     seed,
                     &mut *log,
-                    p.end.is_some(),
+                    true,
                 ),
             }
         } else {
@@ -1677,8 +1682,8 @@ fn plan_stage(
         } else if must.len() >= 2 {
             match crate::track::fence_route::route_through_in_order(
                 &fence_ring,
-                p.distance_m,
-                &route_must,
+                geometry_want_m,
+                &geometry_must,
                 seed,
             ) {
                 Ok(r) => {
@@ -1692,7 +1697,7 @@ fn plan_stage(
                     log(&format!("[track] 按序串点失败（{e}），退回沿边界绕圈"));
                     crate::track::fence_route::route_along_fence(
                         &fence_ring,
-                        road_want_m,
+                        p.distance_m,
                         25.0,
                         &must,
                     )?
@@ -1700,7 +1705,7 @@ fn plan_stage(
             }
         } else {
             log("[track] 没有打卡点，沿围栏内缩 25m 跑");
-            crate::track::fence_route::route_along_fence(&fence_ring, road_want_m, 25.0, &must)?
+            crate::track::fence_route::route_along_fence(&fence_ring, p.distance_m, 25.0, &must)?
         };
         // 沿边界是贴着围墙的稀疏折线，拐角磨圆 + 轻微摆动，别像尺子画的。
         //
@@ -1738,12 +1743,11 @@ fn plan_stage(
         };
         // 建筑避让放在摆动之后：add_wander 会把点横推 ±6m，先避让再摆动
         // 等于白做。这里逐点推出楼体 + 逐段插贴边绕行，外扩 3m 当作墙根。
-        blockers_used = blockers.clone();
         let wandered = if blockers.is_empty() {
             wandered
         } else {
             let before = wandered.len();
-            let avoided = crate::track::fence_route::avoid_blockers(&wandered, &blockers, 3.0);
+            let avoided = crate::track::fence_route::avoid_blockers(&wandered, blockers, 3.0);
             let pushed = avoided.len().saturating_sub(before);
             if pushed > 0 {
                 log(&format!("[block] 绕开建筑/水面，多插 {pushed} 个点"));
@@ -1757,7 +1761,7 @@ fn plan_stage(
         // 禁区不该穿。与其静默失效，不如把话说清楚。
         if !blockers.is_empty() && !must.is_empty() {
             for (i, &m) in must.iter().enumerate() {
-                for poly in &blockers {
+                for poly in blockers {
                     if crate::track::fence_route::contains(poly, m.0, m.1) {
                         log(&format!(
                             "! [block] 第 {} 个打卡点落在某块禁区内部——这个点必须经过，\
@@ -1775,13 +1779,12 @@ fn plan_stage(
         // #4 时把 #4 钉在前面，首过次序变成 1→4→3→2，服务端「按顺序通过
         // 所有点位」直接判失败（实测 5 个点位就是这样）。按序回钉保证后面
         // 的点只可能钉在前一个点之后；钉不上的（距离过远）当场报出来。
-        let (mut sampled, pin_dists) =
-            crate::track::fence_route::resample_with_checkpoints_in_order(
-                &wandered,
-                p.sample_step_m,
-                &must,
-                15.0,
-            );
+        let (sampled, pin_dists) = crate::track::fence_route::resample_with_checkpoints_in_order(
+            &wandered,
+            p.sample_step_m,
+            &must,
+            15.0,
+        );
         for (i, d) in pin_dists.iter().enumerate() {
             if *d > 30.0 {
                 let name = cps.get(i).map_or("", |c| c.name.as_str());
@@ -1792,22 +1795,7 @@ fn plan_stage(
                 ));
             }
         }
-        // 指定终点：把末点钉在终点上。
-        //
-        // 围栏路线是「沿边界/路网跑满里程」，末端自然落在路上，不一定是用户
-        // 选的终点。这里直接替换末点，等于最后一段从路网末端走到终点。
-        // 距离远会打日志——那段是直线，太长会被服务端的「相邻点跳变」挑。
-        if let Some(e) = p.end
-            && let Some(last) = sampled.last().copied()
-        {
-            let gap = crate::track::geo::distance(last, e);
-            if let Some(slot) = sampled.last_mut() {
-                *slot = e;
-            }
-            log(&format!(
-                "[track] 终点：末段从路网末端接过 {gap:.0}m（>200m 那段是直线，可能被判跳变）"
-            ));
-        }
+        // 起终点在共同约束阶段安全连接，不直接覆盖末点制造长直线。
         // 时间戳先占位：⑤ 的 retime 会按速度剖面重算并整体覆盖，
         // 这里算一遍是白算（原来 assign_times 的结果直接被丢弃，
         // 还让人误以为时间来自两处）。占位填 start_ms 即可。
@@ -1848,23 +1836,21 @@ fn plan_stage(
         let _ = &mut rng;
         plan(&req, &mut rng)?
     };
-    // 指定了终点就核对一下末点：planner 里已经钉住了，但 flow 后面还有
-    // 避让/采样/吸附几道处理，任何一道都可能把末点挪开。这里的日志是给
-    // 「App 里没跑到终点」这类反馈用的第一手证据。
-    if let Some((elat, elng)) = p.end
-        && let Some(last) = track.points.last()
-    {
-        let d = crate::track::geo::distance((last.lat, last.lon), (elat, elng));
-        log(&format!(
-            "[track] 终点核对：末点 ({:.6},{:.6}) 与设定终点 ({elat:.6},{elng:.6}) 相距 {d:.1}m",
-            last.lat, last.lon
-        ));
-        if d > 30.0 {
-            log(
-                "! [track] 末点没落在设定终点上：后续避让/吸附把它挪开了，检查 blockers 是否盖住终点",
-            );
-        }
-    }
+    let xy: Vec<_> = track
+        .points
+        .iter()
+        .map(|point| (point.lat, point.lon))
+        .collect();
+    let repaired = constraints.repair(&xy, p.sample_step_m)?;
+    track.actual_length_m = crate::track::geo::path_length(&repaired);
+    track.points = repaired
+        .into_iter()
+        .map(|(lat, lon)| TrackPoint {
+            lat,
+            lon,
+            time_ms: start_ms,
+        })
+        .collect();
 
     log(&format!(
         "√ [track] {} 点，实测 {:.1}m（目标 {:.0}m，偏差 {:.2}%）",
@@ -1875,7 +1861,7 @@ fn plan_stage(
     ));
     Ok(TrackStage {
         cps,
-        blockers_used,
+        constraints,
         track,
         track_mode,
         stadium_fallback,
@@ -1887,7 +1873,7 @@ struct TrackStage {
     /// 打卡点（含 GCJ-02 坐标与 `P{i}` 名字）。
     cps: Vec<Checkpoint>,
     /// 本次避让用的障碍轮廓；只有围栏支路会填。
-    blockers_used: Vec<Vec<(f64, f64)>>,
+    constraints: crate::track::constraints::RouteConstraints,
     /// 规划出来的几何。
     track: crate::track::PlanResult,
     /// `"draw"` / `"stadium"` / `"route"`。
@@ -1905,10 +1891,11 @@ fn sample_stage(
     pol: &PolicyInfo,
     track: &crate::track::PlanResult,
     cps: &[Checkpoint],
-    blockers_used: &[Vec<(f64, f64)>],
+    constraints: &crate::track::constraints::RouteConstraints,
     start_ms: i64,
     log: &mut Log,
 ) -> Result<SampleStage, Error> {
+    let blockers_used = &constraints.blockers;
     // ⑤ 上报采样：**等时间** 5 秒（真机节奏），几何仍走密采样。
     //
     // 这一步换掉的是「按距离采样 + 由几何反推时间」的老做法。
@@ -2171,6 +2158,25 @@ fn sample_stage(
                 "√ [pace] 沿原轨迹重分配主体采样位置 {moved} 点，保留打卡点与时间戳"
             ));
         }
+    }
+
+    if let Some(start) = constraints.start {
+        track_points[0].lat = start.0;
+        track_points[0].lon = start.1;
+    }
+    if let Some(end) = constraints.end {
+        let last = track_points.len() - 1;
+        track_points[last].lat = end.0;
+        track_points[last].lon = end.1;
+    }
+    let final_geometry: Vec<_> = track_points
+        .iter()
+        .map(|point| (point.lat, point.lon))
+        .collect();
+    let repaired = constraints.repair_samples(&final_geometry, &snap_cps)?;
+    for (point, (lat, lon)) in track_points.iter_mut().zip(repaired) {
+        point.lat = lat;
+        point.lon = lon;
     }
 
     // 压平后点都落在原折线上，弧长总和几乎不变，但报文的 totalDis 必须
@@ -2669,7 +2675,7 @@ pub fn dry_run(client: &Client, p: &RunParams, log: &mut Log) -> Result<RunOutco
     let stage = plan_stage(p, &pt, pick.as_ref(), start_ms, log)?;
     let TrackStage {
         cps,
-        blockers_used,
+        constraints,
         track,
         track_mode,
         stadium_fallback,
@@ -2686,7 +2692,7 @@ pub fn dry_run(client: &Client, p: &RunParams, log: &mut Log) -> Result<RunOutco
         track_points,
         real_len,
         timed,
-    } = sample_stage(p, &pol, &track, &cps, &blockers_used, start_ms, log)?;
+    } = sample_stage(p, &pol, &track, &cps, &constraints, start_ms, log)?;
 
     // ⑥ simulate
     let sp = SimParams {
@@ -2804,6 +2810,14 @@ pub fn dry_run(client: &Client, p: &RunParams, log: &mut Log) -> Result<RunOutco
 
     let probe_sub = super::submit::build(&probe, &track_points, &fixed, &sim)?;
     let view = super::submit::verify_view(&probe_sub.save_record, &probe_sub.points)?;
+    // 最后验证真正序列化再反解的坐标，避免报文输出与规划时检查的几何分叉。
+    constraints.validate(
+        &view
+            .points
+            .iter()
+            .map(|point| (point.lat, point.lon))
+            .collect::<Vec<_>>(),
+    )?;
     log(&format!(
         "√ [verify] 从报文反解：{} 点 / {:.0}m / {}s / {} 步 / {} 个步数桶",
         view.point_count,
@@ -3845,6 +3859,66 @@ mod tests {
     use base64::Engine;
     use flate2::read::GzDecoder;
     use std::io::Read;
+
+    #[test]
+    fn drawn_route_keeps_fixed_anchors_and_fence_after_sampling() {
+        let t = crate::test_support::TestDir::new("flow-geometry");
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = t.data().to_string_lossy().into_owned();
+        let _guard = crate::config::Guard::replace(cfg);
+        let start = (30., 104.);
+        let end = (30., 104.002);
+        let p = RunParams {
+            center_lat: start.0,
+            center_lng: start.1,
+            end: Some(end),
+            custom_path: Some(vec![(30., 104.0001), (30.001, 104.001), (30., 104.0019)]),
+            prefer_roads: false,
+            distance_m: 400.,
+            duration_sec: 240,
+            seed: 42,
+            ..Default::default()
+        };
+        let stage = plan_stage(
+            &p,
+            &PointsContext::default(),
+            None,
+            1_700_000_000_000,
+            &mut |_| {},
+        )
+        .unwrap();
+        let xy: Vec<_> = stage.track.points.iter().map(|p| (p.lat, p.lon)).collect();
+        assert_eq!(xy[0], start);
+        assert_eq!(*xy.last().unwrap(), end);
+        let sampled = sample_stage(
+            &p,
+            &PolicyInfo::default(),
+            &stage.track,
+            &stage.cps,
+            &stage.constraints,
+            1_700_000_000_000,
+            &mut |_| {},
+        )
+        .unwrap();
+        let xy: Vec<_> = sampled
+            .track_points
+            .iter()
+            .map(|p| (p.lat, p.lon))
+            .collect();
+        stage.constraints.validate(&xy).unwrap();
+        assert_eq!(xy[0], start);
+        assert_eq!(*xy.last().unwrap(), end);
+        let times =
+            crate::track::sample_times(p.duration_sec, 1_700_000_000_000, p.sample_interval_sec);
+        assert_eq!(
+            sampled
+                .track_points
+                .iter()
+                .map(|p| p.time_ms)
+                .collect::<Vec<_>>(),
+            times
+        );
+    }
 
     #[test]
     fn epoch_is_1970_01_01() {

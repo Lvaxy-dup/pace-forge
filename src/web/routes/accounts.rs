@@ -336,6 +336,9 @@ pub(crate) fn handle_batch(
     body: &Value,
 ) -> Result<(), Error> {
     let plan = PlanForm::parse(body);
+    if let Err(error) = plan.validate_coordinates() {
+        return json_err_kind(request, &error);
+    }
     let batch = BatchForm::parse(body);
     let distance_km = plan.distance_km();
     let duration_min = plan.duration_min();
