@@ -86,6 +86,9 @@ pub(crate) struct HistoryContext {
     pub streak_cur: usize,
     /// 从最近记录中提取的实测海拔区间 `(min, max)`（米）。
     pub history_alt: Option<(i64, i64)>,
+    /// 从最近记录 `reasonList` 读取的顺序约束：`Some(true)` 含 `type=9` 按序通过点位，
+    /// `Some(false)` 明确不含 `type=9`（可安全使用空间环序消除自交），`None` 未知。
+    pub requires_point_order: Option<bool>,
 }
 
 /// 智能起跑时刻建议。
@@ -449,6 +452,30 @@ fn extract_detail_alt_and_anchor(detail: &Value) -> DetailAltAndAnchor {
     };
 
     (alt_range, first_gcj)
+}
+
+/// 从单条历史记录详情的 `reasonList` 中识别学校是否要求按点位数组顺序通过（`type=9`）。
+///
+/// 返回 `Some(true)` 表示规则包含 `type=9` / 「按顺序」约束，必须保持数组顺序；
+/// 返回 `Some(false)` 表示存在明确规则项且不含 `type=9`（例如仅要求 `type=2` 必经点 + `type=3` 普通点），
+/// 此时改用 `stadium_spatial` 空间环序既满足打卡点要求又能彻底消除锯齿穿场自交。
+fn extract_order_requirement(detail: &Value) -> Option<bool> {
+    let list = detail
+        .get("reasonList")
+        .or_else(|| detail.get("data").and_then(|d| d.get("reasonList")))
+        .and_then(Value::as_array)?;
+    if list.is_empty() {
+        return None;
+    }
+    let has_order_rule = list.iter().any(|item| {
+        let is_type9 = item.get("type").and_then(Value::as_i64) == Some(9);
+        let mentions_order = item
+            .get("reason")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.contains("按顺序"));
+        is_type9 || mentions_order
+    });
+    Some(has_order_rule)
 }
 
 /// 根据学校策略、期望里程、坐标与历史体检摘要，求解全维度「零致命、零警告」最优参数。
@@ -835,6 +862,7 @@ pub(crate) fn handle_recommend(
             {
                 let (hist_alt, hist_anchor) = extract_detail_alt_and_anchor(&detail);
                 history.history_alt = hist_alt;
+                history.requires_point_order = extract_order_requirement(&detail);
                 if anchor_gcj.is_none()
                     && let Some(pt) = hist_anchor
                 {
@@ -877,6 +905,20 @@ pub(crate) fn handle_recommend(
         _ => {}
     }
 
+    let recommended_mode = if sport_type == 1 && history.requires_point_order == Some(false) {
+        rec.reasons.push(
+            "本校近期裁定不含「按顺序通过点位（type=9）」约束，已自动推荐「操场绕圈 · 空间环序（平滑闭环）」，消除自由模式锯齿穿场自交（TRACK_SELF_CROSSING）".into(),
+        );
+        Some("stadium_spatial")
+    } else {
+        if sport_type == 1 && history.requires_point_order == Some(true) {
+            rec.reasons.push(
+                "本校近期裁定包含「按顺序通过点位（type=9）」约束，保持按编号顺序规划".into(),
+            );
+        }
+        None
+    };
+
     json_ok(
         request,
         json!({
@@ -898,6 +940,8 @@ pub(crate) fn handle_recommend(
             "startTimeNote": rec.start_time.note,
             "lane": rec.lane,
             "preferRoads": rec.prefer_roads,
+            "recommendedMode": recommended_mode,
+            "requiresPointOrder": history.requires_point_order,
             "suggestReverse": rec.suggest_reverse,
             "anchor": anchor_gcj.map(|(la, ln)| json!({
                 "lat": (la * 1_000_000.0).round() / 1_000_000.0,
@@ -1084,6 +1128,7 @@ mod tests {
             hour_share: 0.80,
             streak_cur: 5,
             history_alt: Some((35, 49)),
+            requires_point_order: Some(false),
         };
         let rec = solve_recommendation(
             &pol,
@@ -1101,5 +1146,27 @@ mod tests {
         // 优先采纳历史实测海拔
         assert_eq!((rec.alt_min, rec.alt_max), (35, 49));
         assert_eq!(rec.alt_source, "history");
+    }
+
+    #[test]
+    fn order_requirement_detects_type9_and_non_ordered_schools() {
+        let non_ordered = json!({
+            "reasonList": [
+                {"type": 2, "reason": "经过必经点位"},
+                {"type": 3, "reason": "至少通过2个普通点位"},
+                {"type": 1, "reason": "最少要跑2.00公里"}
+            ]
+        });
+        assert_eq!(extract_order_requirement(&non_ordered), Some(false));
+
+        let ordered = json!({
+            "reasonList": [
+                {"type": 9, "reason": "按顺序通过所有点位"},
+                {"type": 1, "reason": "最少要跑2.00公里"}
+            ]
+        });
+        assert_eq!(extract_order_requirement(&ordered), Some(true));
+
+        assert_eq!(extract_order_requirement(&json!({})), None);
     }
 }

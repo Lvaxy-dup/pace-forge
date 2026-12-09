@@ -465,6 +465,10 @@ fn stadium_spatial_track(
     if let Some(first) = order.iter().position(|&i| i == 0) {
         order.rotate_left(first);
     }
+    // 预留 2%（20~60m）余量，抵消后续 5 秒等时间采样与弯道弦长折损，防止实测里程贴边跌破下限。
+    let want_m = distance_m + (distance_m * 0.02).clamp(20.0, 60.0);
+    // 若默认切向系数 1.4/1.8 造成环外扩出围栏或在锐角点位处自交打结，自动收紧切向系数再试。
+    const TANGENT_SCALES: [f64; 4] = [1.0, 0.72, 0.48, 0.30];
     for direction in 0..2 {
         // 每轮各自一份，避免第二轮镜像污染原顺序
         let order = {
@@ -475,43 +479,69 @@ fn stadium_spatial_track(
             o
         };
         let points: Vec<_> = order.iter().map(|&i| (cps[i].lat, cps[i].lng)).collect();
-        let track =
-            crate::track::spline::lap_track_through(&points, distance_m, sample_step_m, seed);
-        if track.len() < 3 {
-            continue;
-        }
-        if !fence.is_empty()
-            && track
+        for &scale in &TANGENT_SCALES {
+            let h_scale = crate::track::spline::LOOP_H_SCALE * scale;
+            let h_rev = crate::track::spline::LOOP_H_REV * scale;
+            let base_loop = crate::track::spline::loop_through_with(
+                &points,
+                sample_step_m,
+                crate::track::spline::LOOP_ALPHA_DEG,
+                h_scale,
+                h_rev,
+                crate::track::spline::REVERSAL_EPS,
+            );
+            if base_loop.len() < 4 || crate::track::preflight::has_any_proper_crossing(&base_loop) {
+                continue;
+            }
+            let track = crate::track::spline::lap_track_through_with(
+                &points,
+                want_m,
+                sample_step_m,
+                seed,
+                crate::track::spline::LOOP_ALPHA_DEG,
+                h_scale,
+                h_rev,
+                crate::track::spline::REVERSAL_EPS,
+            );
+            if track.len() < 3 {
+                continue;
+            }
+            if !fence.is_empty()
+                && track
+                    .iter()
+                    .any(|p| !crate::track::fence_route::contains(fence, p.0, p.1))
+            {
+                continue;
+            }
+            if points.iter().any(|&checkpoint| {
+                track
+                    .iter()
+                    .map(|&p| crate::track::geo::distance(p, checkpoint))
+                    .fold(f64::INFINITY, f64::min)
+                    > 8.0
+            }) {
+                continue;
+            }
+            if crate::track::preflight::count_transverse_self_crossings(&track) > 0 {
+                continue;
+            }
+            let sequence = order
                 .iter()
-                .any(|p| !crate::track::fence_route::contains(fence, p.0, p.1))
-        {
-            continue;
+                .map(|&i| format!("#{}", i + 1))
+                .collect::<Vec<_>>()
+                .join("→");
+            log(&format!(
+                "[track] 操场空间环序：{sequence}；原始编号顺序保持不变（切向系数 {scale:.2}×）"
+            ));
+            log(&format!(
+                "[track] 按空间环序绕圈：{} 点，{:.0}m",
+                track.len(),
+                crate::track::geo::path_length(&track)
+            ));
+            return Some(track);
         }
-        if points.iter().any(|&checkpoint| {
-            track
-                .iter()
-                .map(|&p| crate::track::geo::distance(p, checkpoint))
-                .fold(f64::INFINITY, f64::min)
-                > 8.0
-        }) {
-            continue;
-        }
-        let sequence = order
-            .iter()
-            .map(|&i| format!("#{}", i + 1))
-            .collect::<Vec<_>>()
-            .join("→");
-        log(&format!(
-            "[track] 操场空间环序：{sequence}；原始编号顺序保持不变"
-        ));
-        log(&format!(
-            "[track] 按空间环序绕圈：{} 点，{:.0}m",
-            track.len(),
-            crate::track::geo::path_length(&track)
-        ));
-        return Some(track);
     }
-    log("[track] 空间环序无法同时贴合打卡点并留在围栏内");
+    log("[track] 空间环序无法同时满足无自交、贴合打卡点并留在围栏内");
     None
 }
 
@@ -1650,15 +1680,11 @@ fn plan_stage(
 
         // 路网来源两级：OSM 优先（有真实道路等级和拓扑），拿不到再试高德
         // 瓦片。两级都失败才退回几何规划。
+        // 沿路/沿边界规划预留 3.5%（35~100m）余量，抵消后续圆角与 5 秒等时间采样
+        // 的弦长缩短，确保最终上报里程不低于目标。
+        let road_want_m = p.distance_m + (p.distance_m * 0.035).clamp(35.0, 100.0);
         let on_roads = if p.prefer_roads {
-            match try_route_on_roads(
-                &fence_ring,
-                &route_must,
-                p.distance_m,
-                seed,
-                &mut *log,
-                true,
-            ) {
+            match try_route_on_roads(&fence_ring, &route_must, road_want_m, seed, &mut *log, true) {
                 Some(r) => Some(r),
                 None => try_route_on_tiles(
                     &fence_ring,
@@ -1697,7 +1723,7 @@ fn plan_stage(
                     log(&format!("[track] 按序串点失败（{e}），退回沿边界绕圈"));
                     crate::track::fence_route::route_along_fence(
                         &fence_ring,
-                        p.distance_m,
+                        road_want_m,
                         25.0,
                         &must,
                     )?
@@ -1705,7 +1731,7 @@ fn plan_stage(
             }
         } else {
             log("[track] 没有打卡点，沿围栏内缩 25m 跑");
-            crate::track::fence_route::route_along_fence(&fence_ring, p.distance_m, 25.0, &must)?
+            crate::track::fence_route::route_along_fence(&fence_ring, road_want_m, 25.0, &must)?
         };
         // 沿边界是贴着围墙的稀疏折线，拐角磨圆 + 轻微摆动，别像尺子画的。
         //

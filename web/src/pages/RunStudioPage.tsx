@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 import { api } from '@/api/client';
 import type {
+  AccountsResponse,
   CheckpointItem,
   FenceItem,
   PlanIssue,
@@ -97,8 +98,9 @@ function normalizePlanIssues(plan: PlanResponse): { severity: 'fatal' | 'warn' |
 // 默认起跑定位（高德 GCJ-02：经度 117.201678，纬度 34.220931）
 const DEFAULT_START_LAT = '34.220931';
 const DEFAULT_START_LNG = '117.201678';
-// 仅保存在 sessionStorage：切换页面/刷新保留，关闭标签页自动清除；长久保存走「存为预设」
-const RUN_STUDIO_DRAFT_KEY = 'pace_forge_run_studio_draft_v1';
+// 按账号隔离保存在 sessionStorage：同账号切页面保留，切账号自动切换/清空，关闭标签页自动清除；长久保存走「存为预设」
+const LEGACY_DRAFT_KEY = 'pace_forge_run_studio_draft_v1';
+const RUN_STUDIO_DRAFT_PREFIX = 'pace_forge_run_studio_draft_v2:';
 
 interface RunStudioDraft {
   sportType: '1' | '4';
@@ -131,12 +133,18 @@ interface RunStudioDraft {
   drawnPoints: CoordLatLng[];
   recommendInfo: RecommendResponse | null;
   planResult: PlanResponse | null;
-  runResult: RunResponse | null;
 }
 
-function loadSessionDraft(): Partial<RunStudioDraft> {
+function draftKeyFor(accountId: string): string {
+  return `${RUN_STUDIO_DRAFT_PREFIX}${accountId}`;
+}
+
+function loadSessionDraft(accountId: string): Partial<RunStudioDraft> {
   try {
-    const raw = window.sessionStorage.getItem(RUN_STUDIO_DRAFT_KEY);
+    // 清理旧版未按账号隔离的全局草稿，防止残留上个账号的轨迹
+    window.sessionStorage.removeItem(LEGACY_DRAFT_KEY);
+    if (!accountId) return {};
+    const raw = window.sessionStorage.getItem(draftKeyFor(accountId));
     if (!raw) return {};
     const parsed: unknown = JSON.parse(raw);
     if (parsed && typeof parsed === 'object') {
@@ -148,26 +156,51 @@ function loadSessionDraft(): Partial<RunStudioDraft> {
   return {};
 }
 
-function saveSessionDraft(draft: RunStudioDraft): void {
+function saveSessionDraft(accountId: string, draft: RunStudioDraft): void {
+  if (!accountId) return;
+  const key = draftKeyFor(accountId);
   try {
-    window.sessionStorage.setItem(RUN_STUDIO_DRAFT_KEY, JSON.stringify(draft));
+    window.sessionStorage.setItem(key, JSON.stringify(draft));
   } catch {
     // 若大轨迹超出配额，退回仅保存表单与手绘控制点
     try {
-      const compact: RunStudioDraft = { ...draft, planResult: null, runResult: null };
-      window.sessionStorage.setItem(RUN_STUDIO_DRAFT_KEY, JSON.stringify(compact));
+      const compact: RunStudioDraft = { ...draft, planResult: null };
+      window.sessionStorage.setItem(key, JSON.stringify(compact));
     } catch {
       // 隐私模式下忽略
     }
   }
 }
 
+function clearSessionDraft(accountId: string): void {
+  try {
+    window.sessionStorage.removeItem(LEGACY_DRAFT_KEY);
+    if (accountId) window.sessionStorage.removeItem(draftKeyFor(accountId));
+  } catch {
+    // 忽略
+  }
+}
+
 export function RunStudioPage() {
   const queryClient = useQueryClient();
   const toast = useToast();
-  const [initialDraft] = useState<Partial<RunStudioDraft>>(() => loadSessionDraft());
 
-  // 核心表单参数（切换页面自动从 sessionStorage 恢复；关闭页面自动清除）
+  // 订阅当前激活账号：切换账号时立刻隔离地图图层、预览轨迹与表单草稿
+  const { data: accountsData } = useQuery({
+    queryKey: ['accounts'],
+    queryFn: api.accounts,
+    staleTime: 15_000,
+  });
+  const currentAccountId = accountsData?.current ?? '';
+
+  const [initialAccountId] = useState<string>(
+    () => queryClient.getQueryData<AccountsResponse>(['accounts'])?.current ?? '',
+  );
+  const [initialDraft] = useState<Partial<RunStudioDraft>>(() => loadSessionDraft(initialAccountId));
+  // 只有 hydratedAccountId === currentAccountId 时才回写 sessionStorage，彻底避免切账号瞬间串写
+  const [hydratedAccountId, setHydratedAccountId] = useState<string>(initialAccountId);
+
+  // 核心表单参数（同账号切换页面从 sessionStorage 恢复；切换账号自动切换到该账号独立草稿；关闭页面自动清除）
   const [sportType, setSportType] = useState<'1' | '4'>(initialDraft.sportType === '4' ? '4' : '1');
   const [routeMode, setRouteMode] = useState<'free' | 'stadium' | 'stadium_spatial' | 'draw'>(
     initialDraft.routeMode === 'stadium' ||
@@ -231,7 +264,7 @@ export function RunStudioPage() {
   const [blockers, setBlockers] = useState<CoordLatLng[][]>([]);
   const [activeBlocker, setActiveBlocker] = useState<CoordLatLng[]>([]);
 
-  // 规划 & 提交结果
+  // 规划 & 提交结果（提交成功结果 runResult 仅展示当次，不持久化跨页面/跨账号）
   const [planLoading, setPlanLoading] = useState(false);
   const [pointsLoading, setPointsLoading] = useState(false);
   const [recommendLoading, setRecommendLoading] = useState(false);
@@ -239,7 +272,7 @@ export function RunStudioPage() {
     initialDraft.recommendInfo ?? null,
   );
   const [planResult, setPlanResult] = useState<PlanResponse | null>(initialDraft.planResult ?? null);
-  const [runResult, setRunResult] = useState<RunResponse | null>(initialDraft.runResult ?? null);
+  const [runResult, setRunResult] = useState<RunResponse | null>(null);
   const [confirmState, setConfirmState] = useState<{
     dist: number;
     dur: number;
@@ -247,9 +280,56 @@ export function RunStudioPage() {
   } | null>(null);
   const [submitLoading, setSubmitLoading] = useState(false);
 
-  // 自动暂存到 sessionStorage：切换菜单页面返回不丢数据，关闭标签页自动清除
+  // 切换账号时：立刻清空上个账号的轨迹/围栏/点位/提交结果，并加载新账号的独立草稿（或干净默认值）
   useEffect(() => {
-    saveSessionDraft({
+    if (!currentAccountId || currentAccountId === hydratedAccountId) return;
+    const d = loadSessionDraft(currentAccountId);
+    setSportType(d.sportType === '4' ? '4' : '1');
+    setRouteMode(
+      d.routeMode === 'stadium' || d.routeMode === 'stadium_spatial' || d.routeMode === 'draw'
+        ? d.routeMode
+        : 'free',
+    );
+    setLane(d.lane ?? '1');
+    setDistance(d.distance ?? '2.0');
+    setPaceMin(d.paceMin ?? '7.6');
+    setPaceMax(d.paceMax ?? '7.9');
+    setAutoDur(d.autoDur ?? true);
+    setDuration(d.duration ?? '15.5');
+    setNaturalJitter(d.naturalJitter ?? true);
+    setAltMin(d.altMin ?? '');
+    setAltMax(d.altMax ?? '');
+    setSteps(d.steps ?? '');
+    setNoRoads(d.noRoads ?? false);
+    setWhenMode(
+      d.whenMode === 'at' || d.whenMode === 'ago' || d.whenMode === 'rand' ? d.whenMode : 'now',
+    );
+    setAtTime(d.atTime ?? '07:30');
+    setDaysAgo(d.daysAgo ?? '0');
+    setAgoMin(d.agoMin ?? '60');
+    setCoordSys(d.coordSys === 'bd09' || d.coordSys === 'wgs84' ? d.coordSys : 'gcj02');
+    setLatStr(typeof d.latStr === 'string' ? d.latStr : DEFAULT_START_LAT);
+    setLngStr(typeof d.lngStr === 'string' ? d.lngStr : DEFAULT_START_LNG);
+    setEndLatStr(d.endLatStr ?? '');
+    setEndLngStr(d.endLngStr ?? '');
+    setSelectedFenceIdx(d.selectedFenceIdx ?? '');
+    setActivePresetId(d.activePresetId ?? '');
+    setMapMode('none');
+    setShowPreviewTrack(d.showPreviewTrack ?? true);
+    setFence(d.fence ?? null);
+    setCheckpoints(Array.isArray(d.checkpoints) ? d.checkpoints : []);
+    setDrawnPoints(Array.isArray(d.drawnPoints) ? d.drawnPoints : []);
+    setRecommendInfo(d.recommendInfo ?? null);
+    setPlanResult(d.planResult ?? null);
+    setRunResult(null);
+    setConfirmState(null);
+    setHydratedAccountId(currentAccountId);
+  }, [currentAccountId, hydratedAccountId]);
+
+  // 按当前账号自动暂存到 sessionStorage：同账号切换菜单页面返回不丢数据，关闭标签页自动清除
+  useEffect(() => {
+    if (!hydratedAccountId || hydratedAccountId !== currentAccountId) return;
+    saveSessionDraft(hydratedAccountId, {
       sportType,
       routeMode,
       lane,
@@ -280,9 +360,10 @@ export function RunStudioPage() {
       drawnPoints,
       recommendInfo,
       planResult,
-      runResult,
     });
   }, [
+    hydratedAccountId,
+    currentAccountId,
     sportType,
     routeMode,
     lane,
@@ -313,11 +394,10 @@ export function RunStudioPage() {
     drawnPoints,
     recommendInfo,
     planResult,
-    runResult,
   ]);
 
   const { data: fencesData } = useQuery({
-    queryKey: ['fences'],
+    queryKey: ['fences', currentAccountId],
     queryFn: api.fences,
     staleTime: 300_000,
   });
@@ -330,7 +410,7 @@ export function RunStudioPage() {
 
   // 后台读取当前学校规则，驱动安全区仪表与步幅预警
   const { data: policyRecommend } = useQuery({
-    queryKey: ['recommend-policy', sportType],
+    queryKey: ['recommend-policy', currentAccountId, sportType],
     queryFn: () => api.recommend({ sportType: Number(sportType) }),
     staleTime: 300_000,
     retry: 0,
@@ -520,11 +600,18 @@ export function RunStudioPage() {
         if (Number.isFinite(res.daysAgo)) setDaysAgo(String(res.daysAgo));
         if (Number.isFinite(res.agoMin)) setAgoMin(String(res.agoMin));
       }
-      // 4. 操场道次轮换 & 真实路网开关
+      // 4. 操场道次轮换、路线模式 & 真实路网开关
       if (Number.isFinite(res.lane) && res.lane >= 1 && res.lane <= 8) {
         setLane(String(res.lane));
       }
       setNoRoads(!res.preferRoads);
+      let switchedSpatial = false;
+      if (res.recommendedMode === 'stadium_spatial' && sportType === '1' && routeMode !== 'draw') {
+        setRouteMode('stadium_spatial');
+        setEndLatStr('');
+        setEndLngStr('');
+        switchedSpatial = true;
+      }
       // 5. 坐标自动补全 / 经纬度填反纠正
       if (res.anchor && (res.anchor.source === 'swapped_fix' || res.anchor.source === 'fence' || res.anchor.source === 'history')) {
         setCoordSys(res.anchor.coord || 'gcj02');
@@ -532,7 +619,7 @@ export function RunStudioPage() {
         setLngStr(res.anchor.lng.toFixed(6));
       }
       toast.push(
-        `全维度智能配参完成：${res.distance} km · 配速 ${res.paceMin}~${res.paceMax} · 海拔 ${res.altMin}~${res.altMax}m · ${res.whenMode === 'now' ? '现在开始' : `定时 ${res.atTime}`}`,
+        `全维度智能配参完成：${res.distance} km · 配速 ${res.paceMin}~${res.paceMax}${switchedSpatial ? ' · 空间环序' : ''} · 海拔 ${res.altMin}~${res.altMax}m · ${res.whenMode === 'now' ? '现在开始' : `定时 ${res.atTime}`}`,
         'success',
       );
     } catch (err) {
@@ -565,12 +652,19 @@ export function RunStudioPage() {
     toast.push(`已加载路线预设「${p.name}」`, 'success');
   };
 
+  const handleClearMap = () => {
+    setPlanResult(null);
+    setRunResult(null);
+    setFence(null);
+    setCheckpoints([]);
+    setDrawnPoints([]);
+    setSelectedFenceIdx('');
+    setMapMode('none');
+    toast.push('已清除地图上的预览轨迹、围栏与打卡点', 'info');
+  };
+
   const handleResetDraft = () => {
-    try {
-      window.sessionStorage.removeItem(RUN_STUDIO_DRAFT_KEY);
-    } catch {
-      // 忽略
-    }
+    clearSessionDraft(currentAccountId);
     setSportType('1');
     setRouteMode('free');
     setLane('1');
@@ -779,24 +873,33 @@ export function RunStudioPage() {
     return body;
   };
 
-  const handlePlan = async () => {
+  const handlePlan = async (overrideMode?: 'free' | 'stadium' | 'stadium_spatial' | 'draw') => {
     if (coordSwapped) {
       toast.push('起点经纬度填反了（纬度应在 3~54，经度在 73~136），请先点「一键互换」', 'warn');
       return;
     }
+    const effectiveMode = overrideMode ?? routeMode;
     const { dist, dur } = pickExecutionParams();
     if (!(dist > 0) || !(dur > 0)) {
       toast.push('距离和时长必须是正数', 'warn');
       return;
     }
-    if (routeMode === 'draw' && drawnPoints.length < 2) {
+    if (effectiveMode === 'draw' && drawnPoints.length < 2) {
       toast.push('手绘模式请先在地图上点击绘制至少 2 个轨迹点', 'warn');
       return;
     }
     setPlanLoading(true);
     setRunResult(null);
     try {
-      const res = await api.plan(buildPayload(dist, dur));
+      const payload = buildPayload(dist, dur);
+      if (overrideMode) {
+        payload.mode = overrideMode;
+        if (overrideMode === 'stadium_spatial') {
+          delete payload.endLat;
+          delete payload.endLng;
+        }
+      }
+      const res = await api.plan(payload);
       setPlanResult(res);
       if (res.ok === false) {
         toast.push(res.error || '轨迹生成失败，请查看下方日志', 'error');
@@ -863,6 +966,10 @@ export function RunStudioPage() {
         buildPayload(confirmState.dist, confirmState.dur, confirmState.startPreview?.startMs),
       );
       setRunResult(res);
+      // 成绩提交成功后立即清空旧的预览轨迹，避免本次路线一直残留在地图上
+      if (res.submitted) {
+        setPlanResult(null);
+      }
       setConfirmState(null);
       await queryClient.invalidateQueries();
       toast.push(
@@ -1262,6 +1369,11 @@ export function RunStudioPage() {
                   <span className="rounded bg-[var(--surface)] px-1.5 py-0.5 text-[var(--ink)] border border-[var(--border)]">
                     道次 第{recommendInfo.lane}道 · 沿路拟合
                   </span>
+                  {recommendInfo.recommendedMode === 'stadium_spatial' && (
+                    <span className="rounded bg-[var(--surface)] px-1.5 py-0.5 text-[var(--brand-text)] border border-[var(--brand)]/35 font-medium">
+                      路线 空间环序（平滑无自交）
+                    </span>
+                  )}
                   <span className="rounded bg-[var(--surface)] px-1.5 py-0.5 text-[var(--ink)] border border-[var(--border)]">
                     步数 自动推算
                   </span>
@@ -1535,14 +1647,22 @@ export function RunStudioPage() {
               </Button>
             </div>
 
-            <label className="flex cursor-pointer items-center gap-1.5 text-xs text-[var(--muted)]">
-              <input
-                type="checkbox"
-                checked={showPreviewTrack}
-                onChange={(e) => setShowPreviewTrack(e.target.checked)}
-              />
-              显示预览轨迹
-            </label>
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="flex cursor-pointer items-center gap-1.5 text-xs text-[var(--muted)]">
+                <input
+                  type="checkbox"
+                  checked={showPreviewTrack}
+                  onChange={(e) => setShowPreviewTrack(e.target.checked)}
+                />
+                显示预览轨迹
+              </label>
+              {(planResult || runResult || fence || checkpoints.length > 0 || drawnPoints.length > 0) && (
+                <Button variant="ghost" size="sm" onClick={handleClearMap} title="清除地图上残留的轨迹、围栏与打卡点（保留左侧参数）">
+                  <Trash2 className="size-3.5 text-[var(--muted)]" />
+                  清除轨迹
+                </Button>
+              )}
+            </div>
           </div>
 
           {mapMode === 'draw' && (
@@ -1705,22 +1825,43 @@ export function RunStudioPage() {
                 const items = normalizePlanIssues(planResult);
                 if (items.length === 0) return null;
                 const hasWarnOrFatal = items.some((x) => x.severity === 'fatal' || x.severity === 'warn');
+                const hasSelfCrossing = items.some((x) => x.text.includes('[TRACK_SELF_CROSSING]'));
                 return (
                   <div className="mt-4 space-y-2">
                     {hasWarnOrFatal && (
-                      <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--brand)]/30 bg-[var(--brand)]/5 px-3 py-2 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--brand)]/30 bg-[var(--brand)]/5 px-3 py-2 text-xs">
                         <span className="text-[var(--ink)]">
-                          检测到警告或阻断项，可一键应用「智能配参」自动消除步频、步幅与配速警告。
+                          {hasSelfCrossing
+                            ? '检测到轨迹自交或参数警告，可一键切换「空间环序（平滑闭环）」重测或应用「智能配参」。'
+                            : '检测到警告或阻断项，可一键应用「智能配参」自动消除步频、步幅与配速警告。'}
                         </span>
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          onClick={() => void handleSmartRecommend(false)}
-                          loading={recommendLoading}
-                        >
-                          <Wand2 className="size-3.5 text-[var(--brand)]" />
-                          一键修正参数
-                        </Button>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {hasSelfCrossing && sportType === '1' && routeMode !== 'stadium_spatial' && (
+                            <Button
+                              variant="primary"
+                              size="sm"
+                              onClick={() => {
+                                setRouteMode('stadium_spatial');
+                                setEndLatStr('');
+                                setEndLngStr('');
+                                void handlePlan('stadium_spatial');
+                              }}
+                              loading={planLoading}
+                            >
+                              <Compass className="size-3.5" />
+                              切换空间环序并重测
+                            </Button>
+                          )}
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => void handleSmartRecommend(false)}
+                            loading={recommendLoading}
+                          >
+                            <Wand2 className="size-3.5 text-[var(--brand)]" />
+                            一键修正参数
+                          </Button>
+                        </div>
                       </div>
                     )}
                     {items.map((item, idx) => {
@@ -1776,9 +1917,18 @@ export function RunStudioPage() {
       {/* Submit Result */}
       {runResult && (
         <Card className="border-[var(--brand-border)] p-5">
-          <div className="flex items-center gap-2 text-sm font-semibold text-[var(--brand-text)]">
-            <CheckCircle2 className="size-4" />
-            {runResult.submitted ? '成绩提交成功' : '提交流程结束'}
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-sm font-semibold text-[var(--brand-text)]">
+              <CheckCircle2 className="size-4" />
+              {runResult.submitted ? '成绩提交成功' : '提交流程结束'}
+            </div>
+            <button
+              type="button"
+              onClick={() => setRunResult(null)}
+              className="cursor-pointer text-xs text-[var(--muted)] hover:text-[var(--ink)]"
+            >
+              关闭
+            </button>
           </div>
           <div className="font-mono-num mt-3 grid grid-cols-2 gap-3 text-xs sm:grid-cols-5">
             <div>

@@ -92,8 +92,15 @@ export function AuditPage() {
   const [playIdx, setPlayIdx] = useState(0);
   const [playSpeed, setPlaySpeed] = useState<1 | 4 | 16>(4);
 
+  const { data: accountsData } = useQuery({
+    queryKey: ['accounts'],
+    queryFn: api.accounts,
+    staleTime: 15_000,
+  });
+  const currentAccountId = accountsData?.current ?? '';
+
   const { data: recordsRaw, isPending: recordsPending, refetch: refetchRecords } = useQuery({
-    queryKey: ['records', page, sportType],
+    queryKey: ['records', currentAccountId, page, sportType],
     queryFn: () => api.records(page, 15, sportType),
     enabled: tab === 'records',
   });
@@ -103,7 +110,7 @@ export function AuditPage() {
     isFetching: semFetching,
     refetch: refetchSemester,
   } = useQuery({
-    queryKey: ['semester'],
+    queryKey: ['semester', currentAccountId],
     queryFn: api.semester,
     enabled: tab === 'records',
     staleTime: 120_000,
@@ -132,19 +139,35 @@ export function AuditPage() {
     };
   }, [rows, recordsRaw]);
 
+  // 切换账号时立刻清空上个账号的选中记录与地图回放轨迹，避免旧账号轨迹残留
+  const prevAccountRef = useRef<string>(currentAccountId);
+  useEffect(() => {
+    if (!currentAccountId || prevAccountRef.current === currentAccountId) return;
+    prevAccountRef.current = currentAccountId;
+    reqSeqRef.current += 1;
+    autoSelectedRef.current = '';
+    setPage(1);
+    setSelectedRrid(null);
+    setDetailData(null);
+    setTrackPts([]);
+    setTrackStatus('');
+    setPlaying(false);
+    setPlayIdx(0);
+  }, [currentAccountId]);
+
   const autoSelectedRef = useRef<string>('');
   useEffect(() => {
     if (tab !== 'records' || rows.length === 0) return;
-    const key = `${sportType}-${page}-${rows.length}`;
-    if (autoSelectedRef.current === key) return;
     const first = rows[0];
     const rrid = Number(first?.rrid ?? first?.recordId ?? first?.id ?? 0);
+    const key = `${currentAccountId}-${sportType}-${page}-${rrid}`;
+    if (autoSelectedRef.current === key) return;
     if (rrid > 0) {
       autoSelectedRef.current = key;
       void loadRecordDetail(rrid);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab, sportType, page, rows]);
+  }, [tab, currentAccountId, sportType, page, rows]);
 
   const loadRecordDetail = async (rrid: number) => {
     const seq = ++reqSeqRef.current;

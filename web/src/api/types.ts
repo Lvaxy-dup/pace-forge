@@ -201,6 +201,8 @@ export interface RecommendResponse {
   startTimeNote: string;
   lane: number;
   preferRoads: boolean;
+  recommendedMode?: 'free' | 'stadium' | 'stadium_spatial' | 'draw' | null;
+  requiresPointOrder?: boolean | null;
   suggestReverse: boolean;
   anchor?: {
     lat: number;

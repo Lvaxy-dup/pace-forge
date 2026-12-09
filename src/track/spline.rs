@@ -107,7 +107,7 @@ pub const LANE_SHIFT_M: f64 = 0.0;
 /// 进出方向近乎对冲的判定阈值（`d_in + d_out` 的模长）。
 ///
 /// 小于它 ⇒ 该节点是掉头，切向改用「入射方向左转 [`LOOP_ALPHA_DEG`]」。
-const REVERSAL_EPS: f64 = 0.35;
+pub const REVERSAL_EPS: f64 = 0.35;
 
 /// 穿过给定点的闭合 Hermite 环，按弧长近似等距采样。
 ///

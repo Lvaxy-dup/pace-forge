@@ -684,28 +684,175 @@ fn check_physics(c: &Check, issues: &mut Vec<Issue>) {
 /// `type=0「运动数据有问题」`（见 `docs/notes/SERVER-REVIEW-BASELINE.md`：
 /// 自由模式两点之间直线穿场成尖刺是那批记录里唯一的失败项）。
 ///
-/// 只认**真交点**：内部相交、且两条线段不共享端点。闭环起终相接、折返
-/// 擦过同一条边都不算——那是正常跑法，误报会把警告变成噪音。只提示不拦。
+/// 只认**真横向交点**：内部相交、不共享端点、两段均属正常行进长度，且锐交角
+/// 明显大于多圈并行漂移角。闭环起终相接、多圈同向/往返 GPS ±2m 浅角擦过、
+/// 起步站定短抖动都不算——那是正常跑法，误报会把警告变成噪音。只提示不拦。
 fn check_self_crossing(c: &Check, issues: &mut Vec<Issue>) {
     let pts: Vec<(f64, f64)> = c.points.iter().map(|p| (p.lat, p.lon)).collect();
+    let hits = count_transverse_self_crossings(&pts);
+    if hits > 0 {
+        issues.push(Issue::warn(
+            "TRACK_SELF_CROSSING",
+            format!(
+                "轨迹有 {hits} 处自交（线段内部相交），真机跑不出这种形状；\
+                 自由模式直线穿场的记录会被服务端判「运动数据有问题」，\
+                 建议改用「操场绕圈 · 空间环序」模式或让轨迹绕成单圈闭合"
+            ),
+        ));
+    }
+}
+
+/// 统计轨迹中的「真横向自交」处数（供提交前自检与单圈几何校验共用）。
+///
+/// 判定规则：
+/// - 跳过相邻段、闭环首尾段（仅首尾重合），以及两段之间轨迹弧长 < 5m 的驻停微抖动；
+/// - 要求相交两段均 ≥ 8m（排除起步站定与打卡点微调处的短 GPS 抖动）；
+/// - 要求单段锐交角 ≥ 35° 且局部 3 段平滑方向锐交角 ≥ 45°（或 ≥ 45m 跳变段且锐交角 ≥ 20°）；
+/// - 要求两条腿在交点两侧均真正穿透对方直线 ≥ 3.5m（含相邻前/后一点延伸），排除多圈同一
+///   弯道顶点处 ±1~2m GPS 擦边，同时稳定抓出自由模式 12~20m 线段的真 8 字穿场。
+#[must_use]
+pub(crate) fn count_transverse_self_crossings(pts: &[(f64, f64)]) -> usize {
     if pts.len() < 4 {
-        return;
+        return 0;
     }
     let n = pts.len() - 1;
-    // 只查「长段」：真机 GPS 抖动会让相邻小段来回擦过彼此（几米内），
-    // 那不是穿场。自由模式的尖刺一条边就是几十上百米，跨过半场才离谱。
-    const MIN_CROSS_SEG_M: f64 = 25.0;
+    const MIN_SEG_M: f64 = 8.0;
+    const MIN_GAP_ARC_M: f64 = 5.0;
+    const MIN_SEG_ACUTE_DEG: f64 = 35.0;
+    const MIN_WIN_ACUTE_DEG: f64 = 45.0;
+    const MIN_PENETRATION_M: f64 = 3.5;
+    const JUMP_SEG_M: f64 = 45.0;
+    const JUMP_ACUTE_DEG: f64 = 20.0;
+
+    let mlat = crate::track::geo::m_per_deg_lat(pts[0].0).max(1.0);
+    let mlng = crate::track::geo::m_per_deg_lng(pts[0].0).max(1.0);
+    let xy: Vec<(f64, f64)> = pts
+        .iter()
+        .map(|p| ((p.1 - pts[0].1) * mlng, (p.0 - pts[0].0) * mlat))
+        .collect();
+    let segs: Vec<(f64, f64, f64)> = (0..n)
+        .map(|i| {
+            let dy = xy[i + 1].1 - xy[i].1;
+            let dx = xy[i + 1].0 - xy[i].0;
+            (dy, dx, dy.hypot(dx))
+        })
+        .collect();
+    let mut arc = Vec::with_capacity(pts.len());
+    arc.push(0.0f64);
+    for s in &segs {
+        arc.push(arc.last().copied().unwrap_or(0.0) + s.2);
+    }
+    // 局部 3 段平滑方向向量（长轨迹消除弯道错半步采样导致的单段偏角；短夹具退回单段）
+    let win_vec = |idx: usize| -> (f64, f64, f64) {
+        if n < 8 {
+            return segs[idx];
+        }
+        let lo = idx.saturating_sub(1);
+        let hi = (idx + 2).min(n);
+        let dy = xy[hi].1 - xy[lo].1;
+        let dx = xy[hi].0 - xy[lo].0;
+        let len = dy.hypot(dx);
+        if len >= MIN_SEG_M {
+            (dy, dx, len)
+        } else {
+            segs[idx]
+        }
+    };
+    let acute_between = |v1: (f64, f64, f64), v2: (f64, f64, f64)| -> f64 {
+        let cos_abs = ((v1.1 * v2.1 + v1.0 * v2.0) / (v1.2 * v2.2))
+            .abs()
+            .clamp(0.0, 1.0);
+        cos_abs.acos().to_degrees()
+    };
+    // 点 q 到有向直线 (p0 → p1) 的带符号垂直距离（米）
+    let signed_perp = |q: (f64, f64), p0: (f64, f64), s: (f64, f64, f64)| -> f64 {
+        ((q.0 - p0.0) * s.0 - (q.1 - p0.1) * s.1) / s.2
+    };
+    // 检查腿 `leg`（段 [leg, leg+1]，必要时借用 leg-1 / leg+2 延伸）在直线 `line_idx` 两侧
+    // 是否均有 ≥ MIN_PENETRATION_M 的真实穿越深度（弯道顶点 ±1~2m 擦边一侧很浅会被滤掉）
+    let penetrates_both_sides = |leg: usize, line_idx: usize| -> bool {
+        let p0 = xy[line_idx];
+        let ls = segs[line_idx];
+        let d_start = signed_perp(xy[leg], p0, ls);
+        let d_end = signed_perp(xy[leg + 1], p0, ls);
+        let mut pen_start = d_start.abs();
+        if leg > 0 {
+            let d_prev = signed_perp(xy[leg - 1], p0, ls);
+            if d_prev * d_start > 0.0 {
+                pen_start = pen_start.max(d_prev.abs());
+            }
+        }
+        let mut pen_end = d_end.abs();
+        if leg + 2 <= n {
+            let d_next = signed_perp(xy[leg + 2], p0, ls);
+            if d_next * d_end > 0.0 {
+                pen_end = pen_end.max(d_next.abs());
+            }
+        }
+        pen_start >= MIN_PENETRATION_M && pen_end >= MIN_PENETRATION_M
+    };
+
     let mut hits = 0usize;
     for i in 0..n {
+        let s1 = segs[i];
+        if s1.2 < MIN_SEG_M {
+            continue;
+        }
         let (a, b) = (pts[i], pts[i + 1]);
-        if a == b || crate::track::geo::distance(a, b) < MIN_CROSS_SEG_M {
+        let (ax0, ax1) = (a.0.min(b.0), a.0.max(b.0));
+        let (ay0, ay1) = (a.1.min(b.1), a.1.max(b.1));
+        for j in (i + 2)..n {
+            // 首尾相接（闭环）允许：仅当首尾重合时第 0 段与最后一段共用起点。
+            if i == 0 && j == n - 1 && pts[0] == pts[n] {
+                continue;
+            }
+            // 两段之间仅隔极短的驻停/微抖动（< 5m）：实质上仍是同一折点的前后两步
+            if arc[j] - arc[i + 1] < MIN_GAP_ARC_M {
+                continue;
+            }
+            let s2 = segs[j];
+            if s2.2 < MIN_SEG_M {
+                continue;
+            }
+            let (cc, d) = (pts[j], pts[j + 1]);
+            let (cx0, cx1) = (cc.0.min(d.0), cc.0.max(d.0));
+            let (cy0, cy1) = (cc.1.min(d.1), cc.1.max(d.1));
+            if ax1 < cx0 || cx1 < ax0 || ay1 < cy0 || cy1 < ay0 {
+                continue;
+            }
+            if proper_cross(a, b, cc, d) {
+                let seg_acute = acute_between(s1, s2);
+                let win_acute = acute_between(win_vec(i), win_vec(j));
+                let angle_ok = (seg_acute >= MIN_SEG_ACUTE_DEG && win_acute >= MIN_WIN_ACUTE_DEG)
+                    || (s1.2.max(s2.2) >= JUMP_SEG_M
+                        && seg_acute >= JUMP_ACUTE_DEG
+                        && win_acute >= JUMP_ACUTE_DEG);
+                if angle_ok && penetrates_both_sides(i, j) && penetrates_both_sides(j, i) {
+                    hits += 1;
+                    break; // 一条段跨到别人就算一处，不按交点数量重复计
+                }
+            }
+        }
+    }
+    hits
+}
+
+/// 单圈几何折线是否存在任意严格自交（用于校验未加多圈前的基环是否为简单闭合曲线）。
+#[must_use]
+pub(crate) fn has_any_proper_crossing(pts: &[(f64, f64)]) -> bool {
+    if pts.len() < 4 {
+        return false;
+    }
+    let n = pts.len() - 1;
+    for i in 0..n {
+        let (a, b) = (pts[i], pts[i + 1]);
+        if a == b {
             continue;
         }
         let (ax0, ax1) = (a.0.min(b.0), a.0.max(b.0));
         let (ay0, ay1) = (a.1.min(b.1), a.1.max(b.1));
         for j in (i + 2)..n {
-            // 首尾相接（闭环）允许：第 0 段与最后一段共用起点。
-            if i == 0 && j == n - 1 {
+            if i == 0 && j == n - 1 && pts[0] == pts[n] {
                 continue;
             }
             let (cc, d) = (pts[j], pts[j + 1]);
@@ -718,21 +865,11 @@ fn check_self_crossing(c: &Check, issues: &mut Vec<Issue>) {
                 continue;
             }
             if proper_cross(a, b, cc, d) {
-                hits += 1;
-                break; // 一条长段跨到别人就算一处，不按交点数量重复计
+                return true;
             }
         }
     }
-    if hits > 0 {
-        issues.push(Issue::warn(
-            "TRACK_SELF_CROSSING",
-            format!(
-                "轨迹有 {hits} 处自交（线段内部相交），真机跑不出这种形状；\
-                 自由模式直线穿场的记录会被服务端判「运动数据有问题」，\
-                 建议改用操场模式或让轨迹绕成单圈闭合"
-            ),
-        ));
-    }
+    false
 }
 
 /// 线段严格相交：两侧方向相反，且交点不在端点（端点相接不算）。
@@ -1012,6 +1149,119 @@ mod tests {
                 .any(|i| i.code == "TRACK_SELF_CROSSING" && i.level == Level::Warn),
             "8 字轨迹没报自交：{:?}",
             r.lines()
+        );
+
+        // ③ 多圈平行跑道浅角漂移（~6°，即使有 27m 正常长段）：真机正常多圈，不该误报
+        let mlat = crate::track::geo::m_per_deg_lat(lat0);
+        let mlng = crate::track::geo::m_per_deg_lng(lat0);
+        let xy = |i: i64, x_m: f64, y_m: f64| TrackPoint {
+            lat: lat0 + y_m / mlat,
+            lon: lon0 + x_m / mlng,
+            time_ms: start + i * 5_000,
+        };
+        let parallel_laps = vec![
+            xy(0, 0.0, 0.0),
+            xy(1, 27.0, 0.0),
+            xy(2, 54.0, 1.5),
+            xy(3, 54.0, 30.0),
+            xy(4, 0.0, 30.0),
+            // 第二圈沿直道轻微横漂 2m 擦过第一圈（夹角 ~6.4°）
+            xy(5, 0.0, 1.5),
+            xy(6, 27.0, -1.5),
+            xy(7, 54.0, 0.0),
+        ];
+        let c_par = Check {
+            points: &parallel_laps,
+            ..c
+        };
+        let r_par = inspect(&c_par);
+        assert!(
+            !r_par.issues.iter().any(|i| i.code == "TRACK_SELF_CROSSING"),
+            "多圈平行浅角漂移被误报自交：{:?}",
+            r_par.lines()
+        );
+
+        // ④ 真实自由模式 15m 线段垂直穿场（~90°）：低于旧 25m 门槛也必须抓住
+        let short_cross = vec![
+            xy(0, 0.0, 0.0),
+            xy(1, 16.0, 16.0),
+            xy(2, 32.0, 16.0),
+            xy(3, 16.0, 0.0),
+            xy(4, 0.0, 16.0),
+        ];
+        let c_short = Check {
+            points: &short_cross,
+            ..c
+        };
+        let r_short = inspect(&c_short);
+        assert!(
+            r_short
+                .issues
+                .iter()
+                .any(|i| i.code == "TRACK_SELF_CROSSING" && i.level == Level::Warn),
+            "15m 线段 90° 穿场漏报：{:?}",
+            r_short.lines()
+        );
+
+        // ⑤ 多圈田径场 25m 弯道错半步采样 + GPS 漂移（单段交角 ~46°，局部 3 段方向 ~30°）：
+        // 属于真实多圈跑道重合，不该误报 TRACK_SELF_CROSSING
+        let bend_overlap = vec![
+            xy(0, -12.4, 1.6),
+            xy(1, 0.0, 0.0),
+            xy(2, 12.9, 0.0),
+            xy(3, 22.6, 7.1),
+            xy(4, 28.0, 20.0),
+            xy(5, 10.0, 35.0),
+            xy(6, -25.0, 18.0),
+            xy(7, -20.0, -6.0),
+            // 第二圈沿同一弯道错半步 + 横漂 3m（[9]→[10] 在 (9.3,0) 以 46° 擦过 [1]→[2]）
+            xy(8, -5.5, -7.3),
+            xy(9, 6.6, -2.8),
+            xy(10, 15.8, 6.7),
+            xy(11, 24.3, 17.0),
+        ];
+        let c_bend = Check {
+            points: &bend_overlap,
+            ..c
+        };
+        let r_bend = inspect(&c_bend);
+        assert!(
+            !r_bend
+                .issues
+                .iter()
+                .any(|i| i.code == "TRACK_SELF_CROSSING"),
+            "多圈弯道错半步采样被误报自交：{:?}",
+            r_bend.lines()
+        );
+
+        // ⑥ 路径中段 0.4m 驻停微抖动（j=i+2 仅隔 0.4m）+ 弯道顶点 0.7m 擦边：不该误报
+        let pause_and_apex = vec![
+            xy(0, -12.4, 2.2),
+            xy(1, 0.0, 0.0),
+            xy(2, 15.6, 6.0),
+            xy(3, 23.8, 23.7),
+            // 驻停 0.4m 抖动
+            xy(4, 23.4, 23.7),
+            xy(5, 10.0, 38.0),
+            xy(6, -15.0, 30.0),
+            xy(7, -20.9, 25.9),
+            xy(8, -15.2, 8.2),
+            // 同一弯道顶点处仅擦过 0.7m，出弯仍沿原路走
+            xy(9, 2.7, 0.4),
+            xy(10, 14.5, 3.8),
+        ];
+        let c_apex = Check {
+            points: &pause_and_apex,
+            ..c
+        };
+        let r_apex = inspect(&c_apex);
+        assert!(
+            !r_apex
+                .issues
+                .iter()
+                .any(|i| i.code == "TRACK_SELF_CROSSING"),
+            "驻停抖动或弯道顶点 0.7m 擦边被误报自交：{:?}",
+            r_apex.lines()
         );
     }
 

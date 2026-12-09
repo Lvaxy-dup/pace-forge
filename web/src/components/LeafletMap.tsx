@@ -259,6 +259,8 @@ export function LeafletMap({
       }
     } else if (fitTargets.length === 1 && interactionMode === 'none') {
       map.setView(fitTargets[0], 16);
+    } else if (fitTargets.length === 0 && interactionMode === 'none') {
+      map.setView(DEFAULT_MAP_CENTER, 16);
     }
 
     window.setTimeout(() => map.invalidateSize(), 60);

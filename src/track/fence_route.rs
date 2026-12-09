@@ -1061,11 +1061,8 @@ pub fn route_through_in_order(
 
         // 二次贝塞尔：控制点在弧顶
         let ctrl = (mid.0 + ny * bulge / mlat, mid.1 + nx * bulge / mlng);
-        // 避让：这一段弧不能从「还没轮到」的点位旁边擦过去。
-        //
-        // 真实打卡点里 P1 和 P4 只隔 106m，第一段弧鼓出来就会从 P4 边上过，
-        // 服务端按「按顺序通过所有点位」判定时会认为 P4 提前通过了，
-        // 后面的顺序全乱。检测到就反向弯曲（换另一侧），仍冲突就压平。
+        // 避让：这一段弧既不能从「还没轮到」的点位旁边擦过去，也要尽量避免与
+        // 前面已经画好的腿相交（否则鼓弧彼此交叉形成 8 字自交）。
         // 「后续点位」= 闭环里排在它后面的点；末尾那个重复的起点不算
         // （否则第一段弧会被迫绕开起点自己）。
         let later: Vec<(f64, f64)> = if i + 2 < closed.len() - 1 {
@@ -1073,32 +1070,63 @@ pub fn route_through_in_order(
         } else {
             Vec::new()
         };
-        let grazes = |c: (f64, f64)| -> bool {
-            // 沿曲线采样看有没有蹭到后续点位
-            for k in 1..12 {
+        let sample_arc = |c: (f64, f64)| -> Vec<(f64, f64)> {
+            let mut arc = Vec::with_capacity(13);
+            for k in 0..=12 {
                 let t = f64::from(k) / 12.0;
                 let u = 1.0 - t;
-                let q = (
+                arc.push((
                     u * u * a.0 + 2.0 * u * t * c.0 + t * t * b.0,
                     u * u * a.1 + 2.0 * u * t * c.1 + t * t * b.1,
-                );
-                if later.iter().any(|m| distance(q, *m) < 30.0) {
-                    return true;
+                ));
+            }
+            arc
+        };
+        let grazes = |c: (f64, f64)| -> bool {
+            let arc = sample_arc(c);
+            arc[1..12]
+                .iter()
+                .any(|&q| later.iter().any(|m| distance(q, *m) < 30.0))
+        };
+        let crossing_count = |c: (f64, f64)| -> usize {
+            if points.len() < 3 {
+                return 0;
+            }
+            let arc = sample_arc(c);
+            let is_closing = i + 1 == legs;
+            // 排除与当前弧共享起/终点的邻近小段，只统计真正跨过已画轨迹的内部相交
+            let start_idx = if is_closing { 2 } else { 0 };
+            let end_idx = points.len().saturating_sub(2);
+            if start_idx >= end_idx {
+                return 0;
+            }
+            let mut hits = 0usize;
+            for seg_a in arc.windows(2) {
+                for seg_b in points[start_idx..end_idx].windows(2) {
+                    if seg_intersect(seg_a[0], seg_a[1], seg_b[0], seg_b[1]) {
+                        hits += 1;
+                    }
                 }
             }
-            false
+            hits
         };
-        let mut ctrl = ctrl;
-        if grazes(ctrl) {
-            // 换到另一侧
-            let alt = (mid.0 - ny * bulge / mlat, mid.1 - nx * bulge / mlng);
-            ctrl = if grazes(alt) {
-                // 两侧都蹭到，压平成直线
-                mid
-            } else {
-                alt
-            };
-        }
+        let alt = (mid.0 - ny * bulge / mlat, mid.1 - nx * bulge / mlng);
+        let gentle_in = (
+            mid.0 + ny * (bulge * 0.35) / mlat,
+            mid.1 + nx * (bulge * 0.35) / mlng,
+        );
+        let gentle_out = (
+            mid.0 - ny * (bulge * 0.35) / mlat,
+            mid.1 - nx * (bulge * 0.35) / mlng,
+        );
+        // 在不擦到后续点位的候选里，优先挑与已画路段交叉最少的；全部都蹭点才压平为直线
+        let candidates = [ctrl, alt, gentle_in, gentle_out, mid];
+        let ctrl = candidates
+            .iter()
+            .copied()
+            .filter(|&c| !grazes(c))
+            .min_by_key(|&c| crossing_count(c))
+            .unwrap_or(mid);
         let steps = ((d / 8.0) as usize).clamp(8, 400);
         // 随机偏摆：调制的是**控制点相对中点的偏移量**，不是绝对坐标。
         //
@@ -1165,34 +1193,20 @@ pub fn route_through_in_order(
     let lap_pts = points.clone();
     let lap_len = path_len(&lap_pts);
     if lap_len >= 20.0 {
-        let cx = lap_pts.iter().map(|p| p.0).sum::<f64>() / lap_pts.len() as f64;
-        let cy = lap_pts.iter().map(|p| p.1).sum::<f64>() / lap_pts.len() as f64;
-        let mlat = m_per_deg_lat(cx).max(1.0);
-        let mlng = m_per_deg_lng(cy).max(1.0);
-        let mut lap = 0usize;
         while total < stop_at && guard < 200 && total < hard_cap {
             guard += 1;
-            // 圈与圈之间横向挪几米（真人换道），免得完全重合。
-            let off = (lap % 2) as f64 * 3.0;
-            for &q in &lap_pts {
-                let p = if off > 0.0 {
-                    let dx = (q.0 - cx) / mlat;
-                    let dy = (q.1 - cy) / mlng;
-                    let d = (dx * dx + dy * dy).sqrt().max(1e-9);
-                    (q.0 + (dx / d) * off / mlat, q.1 + (dy / d) * off / mlng)
-                } else {
-                    q
-                };
-                if !contains(fence, p.0, p.1) {
+            // 跳过首点（与上一圈末点重合）；圈间错开交给后续按累计弧长作用的 add_wander，
+            // 避免旧实现用 `off = (lap % 2) * 3.0` 在接缝处硬横跳产生多余交叉与尖角。
+            for &q in lap_pts.iter().skip(1) {
+                if !contains(fence, q.0, q.1) {
                     continue;
                 }
-                total += distance(*points.last().unwrap(), p);
-                points.push(p);
+                total += distance(*points.last().unwrap(), q);
+                points.push(q);
                 if total >= stop_at {
                     break;
                 }
             }
-            lap += 1;
         }
     }
 
