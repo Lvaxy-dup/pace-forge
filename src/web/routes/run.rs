@@ -429,15 +429,26 @@ fn respond_local(
         (pts, t.actual_length_m)
     };
 
+    let is_local_stadium =
+        custom_path_bd09(f).is_none() && mode == "stadium" && parse_end(f).is_none();
+    let (start_anchor, end_anchor) = if is_local_stadium {
+        (xy.first().copied(), xy.last().copied())
+    } else {
+        (Some((lat, lng)), parse_end(f))
+    };
     let constraints = crate::track::constraints::RouteConstraints {
         blockers: crate::track::roadnet::load_local_blockers_bd09(),
-        start: Some((lat, lng)),
-        end: Some(parse_end(f).unwrap_or((lat, lng))),
+        start: start_anchor,
+        end: end_anchor,
         ..Default::default()
     };
-    let xy = match constraints.repair(&xy, 5.0) {
-        Ok(path) => path,
-        Err(error) => return json_err_kind(request, &error),
+    let xy = if constraints.validate(&xy).is_ok() {
+        xy
+    } else {
+        match constraints.repair(&xy, 5.0) {
+            Ok(path) => path,
+            Err(error) => return json_err_kind(request, &error),
+        }
     };
 
     // ── 上报采样：等时间 5 秒（真机节奏）──
@@ -463,10 +474,13 @@ fn respond_local(
     if track_points.len() < 2 {
         return json_err(request, "时间戳生成失败");
     }
-    track_points[0].lat = lat;
-    track_points[0].lon = lng;
-    let end = constraints.end.unwrap_or((lat, lng));
-    if let Some(last) = track_points.last_mut() {
+    if let Some(start) = constraints.start {
+        track_points[0].lat = start.0;
+        track_points[0].lon = start.1;
+    }
+    if let Some(end) = constraints.end
+        && let Some(last) = track_points.last_mut()
+    {
         last.lat = end.0;
         last.lon = end.1;
     }

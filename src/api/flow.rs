@@ -1441,14 +1441,14 @@ fn plan_stage(
         .chain(extra_fences.iter().flatten().copied())
         .collect();
     let blockers_used = collect_route_blockers(p, &all_boundary, &cps, log);
-    let constraints = crate::track::constraints::RouteConstraints {
+    let mut constraints = crate::track::constraints::RouteConstraints {
         fence: fence_ring.clone(),
         extra_fences,
         blockers: blockers_used.clone(),
         start: Some(start),
-        end: Some(p.end.unwrap_or(start)),
+        end: p.end,
     };
-    if !constraints.allows_point(start) || !constraints.allows_point(p.end.unwrap_or(start)) {
+    if p.end.is_some_and(|end| !constraints.allows_point(end)) {
         return Err(ErrorKind::fence(
             "起终点落在围栏外或建筑禁区内，请调整位置或核对地图标注".into(),
         ));
@@ -1619,6 +1619,12 @@ fn plan_stage(
         } else {
             "stadium"
         };
+        // 操场绕圈是按打卡点反推出来的跑道闭环，起终点自然落在跑道上，
+        // 不能强行把表单/校区中心锚点拼成两段穿场直线。
+        if let (Some(&first), Some(&last)) = (pts.first(), pts.last()) {
+            constraints.start = Some(first);
+            constraints.end = Some(last);
+        }
         // 操场绕圈：打卡点在跑道上，椭圆天然穿过它们；时间戳先按均匀分配，
         // 后面 retime 会按速度模型重排，这里只需要一个合法初值。
         let n = pts.len();
@@ -1651,10 +1657,14 @@ fn plan_stage(
         let _ = &mut rng;
 
         let must: Vec<(f64, f64)> = cps.iter().map(|c| (c.lat, c.lng)).collect();
-        // 起终点与官方点位分开：路网骨架从设定起点出发，最后回到起点或指定终点。
+        let end_is_fixed = p.end.is_some();
+        // 起终点与官方点位分开：路网骨架从设定起点出发；仅在用户显式指定终点时
+        // 固定末尾，否则允许路网自然跑满里程，避免末尾硬扯折返或直线跳回起点。
         let mut route_must = vec![start];
         route_must.extend_from_slice(&must);
-        route_must.push(p.end.unwrap_or(start));
+        if let Some(end) = p.end {
+            route_must.push(end);
+        }
         let mut geometry_must = vec![start];
         geometry_must.extend_from_slice(&must);
         // 几何串点会先闭环，给指定终点的安全连接预留长度。
@@ -1684,15 +1694,22 @@ fn plan_stage(
         // 的弦长缩短，确保最终上报里程不低于目标。
         let road_want_m = p.distance_m + (p.distance_m * 0.035).clamp(35.0, 100.0);
         let on_roads = if p.prefer_roads {
-            match try_route_on_roads(&fence_ring, &route_must, road_want_m, seed, &mut *log, true) {
+            match try_route_on_roads(
+                &fence_ring,
+                &route_must,
+                road_want_m,
+                seed,
+                &mut *log,
+                end_is_fixed,
+            ) {
                 Some(r) => Some(r),
                 None => try_route_on_tiles(
                     &fence_ring,
                     &route_must,
-                    p.distance_m,
+                    road_want_m,
                     seed,
                     &mut *log,
-                    true,
+                    end_is_fixed,
                 ),
             }
         } else {
@@ -1862,21 +1879,34 @@ fn plan_stage(
         let _ = &mut rng;
         plan(&req, &mut rng)?
     };
+    if constraints
+        .start
+        .is_some_and(|s| !constraints.allows_point(s))
+        || constraints
+            .end
+            .is_some_and(|e| !constraints.allows_point(e))
+    {
+        return Err(ErrorKind::fence(
+            "起终点落在围栏外或建筑禁区内，请调整位置或核对地图标注".into(),
+        ));
+    }
     let xy: Vec<_> = track
         .points
         .iter()
         .map(|point| (point.lat, point.lon))
         .collect();
-    let repaired = constraints.repair(&xy, p.sample_step_m)?;
-    track.actual_length_m = crate::track::geo::path_length(&repaired);
-    track.points = repaired
-        .into_iter()
-        .map(|(lat, lon)| TrackPoint {
-            lat,
-            lon,
-            time_ms: start_ms,
-        })
-        .collect();
+    if constraints.validate(&xy).is_err() {
+        let repaired = constraints.repair(&xy, p.sample_step_m)?;
+        track.actual_length_m = crate::track::geo::path_length(&repaired);
+        track.points = repaired
+            .into_iter()
+            .map(|(lat, lon)| TrackPoint {
+                lat,
+                lon,
+                time_ms: start_ms,
+            })
+            .collect();
+    }
 
     log(&format!(
         "√ [track] {} 点，实测 {:.1}m（目标 {:.0}m，偏差 {:.2}%）",
@@ -2187,11 +2217,31 @@ fn sample_stage(
     }
 
     if let Some(start) = constraints.start {
+        let prev = (track_points[0].lat, track_points[0].lon);
+        if pinned.contains(&0)
+            && crate::track::distance(prev, start) > 0.05
+            && track_points.len() >= 3
+            && !pinned.contains(&1)
+            && constraints.allows_point(prev)
+        {
+            track_points[1].lat = prev.0;
+            track_points[1].lon = prev.1;
+        }
         track_points[0].lat = start.0;
         track_points[0].lon = start.1;
     }
     if let Some(end) = constraints.end {
         let last = track_points.len() - 1;
+        let prev = (track_points[last].lat, track_points[last].lon);
+        if pinned.contains(&last)
+            && crate::track::distance(prev, end) > 0.05
+            && track_points.len() >= 3
+            && !pinned.contains(&(last - 1))
+            && constraints.allows_point(prev)
+        {
+            track_points[last - 1].lat = prev.0;
+            track_points[last - 1].lon = prev.1;
+        }
         track_points[last].lat = end.0;
         track_points[last].lon = end.1;
     }
@@ -2846,13 +2896,11 @@ pub fn dry_run(client: &Client, p: &RunParams, log: &mut Log) -> Result<RunOutco
     let probe_sub = super::submit::build(&probe, &track_points, &fixed, &sim)?;
     let view = super::submit::verify_view(&probe_sub.save_record, &probe_sub.points)?;
     // 最后验证真正序列化再反解的坐标，避免报文输出与规划时检查的几何分叉。
-    constraints.validate(
-        &view
-            .points
-            .iter()
-            .map(|point| (point.lat, point.lon))
-            .collect::<Vec<_>>(),
-    )?;
+    // BD-09 → GCJ-02（7 位小数）→ BD-09 往返在全国范围内存在约 0.05~0.23m 精度损失，
+    // 故先严格验收送检前 BD-09 轨迹，再核对反解点列逐点漂移不超过 0.5m。
+    let expected_xy: Vec<_> = track_points.iter().map(|pt| (pt.lat, pt.lon)).collect();
+    let decoded_xy: Vec<_> = view.points.iter().map(|pt| (pt.lat, pt.lon)).collect();
+    constraints.validate_roundtrip(&expected_xy, &decoded_xy, 0.5)?;
     log(&format!(
         "√ [verify] 从报文反解：{} 点 / {:.0}m / {}s / {} 步 / {} 个步数桶",
         view.point_count,
@@ -3953,6 +4001,147 @@ mod tests {
                 .collect::<Vec<_>>(),
             times
         );
+        // 真实报文序列化 → 反解往返校验（覆盖 BD-09 → GCJ-02 7 位小数 → BD-09 精度漂移）
+        let sim = crate::track::simulate(
+            &sampled.timed,
+            &SimParams {
+                total_distance_m: sampled.real_len as f64,
+                total_sec: p.duration_sec,
+                seed: 42,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let probe = SubmitParams {
+            uid: "u".into(),
+            unid: "n".into(),
+            uuid: "00000000-0000-4000-8000-000000000042".into(),
+            sport_type: 1,
+            total_distance_m: sampled.real_len,
+            total_time_sec: p.duration_sec,
+            total_steps: sim.total_steps,
+            start_time_ms: 1_700_000_000_000,
+            stop_time_ms: 1_700_000_000_000 + p.duration_sec * 1000,
+            sel_distance_m: sampled.real_len,
+            sel_run_time_sec: p.duration_sec,
+            policy: "0".into(),
+            run_area_id: 0,
+            geo_fences_json: "[]".into(),
+            total_ascent: 0,
+            alt_range: None,
+        };
+        let sub = submit::build(&probe, &sampled.track_points, &[], &sim).unwrap();
+        let view = submit::verify_view(&sub.save_record, &sub.points).unwrap();
+        let decoded: Vec<_> = view.points.iter().map(|pt| (pt.lat, pt.lon)).collect();
+        stage
+            .constraints
+            .validate_roundtrip(&xy, &decoded, 0.5)
+            .unwrap();
+    }
+
+    #[test]
+    fn stadium_spatial_does_not_spike_to_offset_anchor_and_passes_roundtrip() {
+        let t = crate::test_support::TestDir::new("flow-stadium-roundtrip");
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = t.data().to_string_lossy().into_owned();
+        let _guard = crate::config::Guard::replace(cfg);
+        let lat0 = 34.226_782;
+        let lng0 = 117.207_937;
+        let klat = crate::track::geo::m_per_deg_lat(lat0);
+        let klng = crate::track::geo::m_per_deg_lng(lat0);
+        let pt_at = |dy: f64, dx: f64| (lat0 + dy / klat, lng0 + dx / klng);
+        let coords = vec![
+            pt_at(0.0, 0.0),
+            pt_at(0.0, 90.0),
+            pt_at(70.0, 90.0),
+            pt_at(70.0, 0.0),
+            pt_at(35.0, -35.0),
+        ];
+        let gcj_coords: Vec<_> = coords
+            .iter()
+            .map(|&(la, ln)| crate::api::coord::bd09_to_gcj02(la, ln))
+            .collect();
+        let pt_ctx = PointsContext {
+            coords,
+            gcj_coords,
+            ..Default::default()
+        };
+        // 故意把表单中心放在跑道外 80m 处，模拟用户未改默认坐标直接选操场空间环序
+        let anchor = pt_at(-80.0, -40.0);
+        let p = RunParams {
+            center_lat: anchor.0,
+            center_lng: anchor.1,
+            prefer_stadium: true,
+            stadium_order: StadiumOrder::Spatial,
+            prefer_roads: false,
+            distance_m: 2000.0,
+            duration_sec: 840,
+            seed: 42,
+            ..Default::default()
+        };
+        let stage = plan_stage(&p, &pt_ctx, None, 1_700_000_000_000, &mut |_| {}).unwrap();
+        assert_eq!(stage.track_mode, "stadium_spatial");
+        let first = (stage.track.points[0].lat, stage.track.points[0].lon);
+        assert!(
+            crate::track::distance(first, anchor) > 40.0,
+            "操场路线起点应留在跑道上，而不是被拉回远处锚点"
+        );
+        assert!(
+            stage.track.actual_length_m < 2150.0,
+            "操场路线不应被起终点直线拉长，实际 {:.1}m",
+            stage.track.actual_length_m
+        );
+
+        let sampled = sample_stage(
+            &p,
+            &PolicyInfo::default(),
+            &stage.track,
+            &stage.cps,
+            &stage.constraints,
+            1_700_000_000_000,
+            &mut |_| {},
+        )
+        .unwrap();
+        let expected: Vec<_> = sampled
+            .track_points
+            .iter()
+            .map(|pt| (pt.lat, pt.lon))
+            .collect();
+        let sim = crate::track::simulate(
+            &sampled.timed,
+            &SimParams {
+                total_distance_m: sampled.real_len as f64,
+                total_sec: p.duration_sec,
+                seed: 42,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let probe = SubmitParams {
+            uid: "u".into(),
+            unid: "n".into(),
+            uuid: "00000000-0000-4000-8000-000000000042".into(),
+            sport_type: 1,
+            total_distance_m: sampled.real_len,
+            total_time_sec: p.duration_sec,
+            total_steps: sim.total_steps,
+            start_time_ms: 1_700_000_000_000,
+            stop_time_ms: 1_700_000_000_000 + p.duration_sec * 1000,
+            sel_distance_m: sampled.real_len,
+            sel_run_time_sec: p.duration_sec,
+            policy: "0".into(),
+            run_area_id: 0,
+            geo_fences_json: "[]".into(),
+            total_ascent: 0,
+            alt_range: None,
+        };
+        let sub = submit::build(&probe, &sampled.track_points, &[], &sim).unwrap();
+        let view = submit::verify_view(&sub.save_record, &sub.points).unwrap();
+        let decoded: Vec<_> = view.points.iter().map(|pt| (pt.lat, pt.lon)).collect();
+        stage
+            .constraints
+            .validate_roundtrip(&expected, &decoded, 0.5)
+            .unwrap();
     }
 
     #[test]

@@ -329,12 +329,12 @@ impl RouteConstraints {
         if path.len() < 2 {
             return Err(ErrorKind::fence("有效路线点不足".into()));
         }
-        if self.start.is_some_and(|p| distance(p, path[0]) > 0.05)
-            || self
-                .end
-                .is_some_and(|p| distance(p, path[path.len() - 1]) > 0.05)
-        {
-            return Err(ErrorKind::fence("最终路线起终点偏离设定位置".into()));
+        let start_err = self.start.map_or(0.0, |p| distance(p, path[0]));
+        let end_err = self.end.map_or(0.0, |p| distance(p, path[path.len() - 1]));
+        if start_err > 0.05 || end_err > 0.05 {
+            return Err(ErrorKind::fence(format!(
+                "最终路线起终点偏离设定位置（起点偏差 {start_err:.2}m，终点偏差 {end_err:.2}m）"
+            )));
         }
         if let Some(index) = path
             .windows(2)
@@ -344,6 +344,48 @@ impl RouteConstraints {
                 "最终路线第 {} 段穿过建筑/禁区或围栏外部，已停止生成；请调整路线或增加时长以容纳拐角",
                 index + 1
             )));
+        }
+        Ok(())
+    }
+
+    /// 报文序列化再反解后的几何验收。
+    ///
+    /// 提交报文会将 BD-09 转为 7 位小数的 GCJ-02，`verify_view` 再反算回 BD-09；
+    /// 这一非迭代逆变换叠加小数截断在中国境内会产生约 0.05~0.23m 的固有漂移，
+    /// 直接拿纯 BD-09 的 0.05m / 0.005m 阈值硬卡反解点列会导致全国绝大部分坐标
+    /// 误报「起终点偏离」或边界顶点越界。
+    ///
+    /// 这里先对送检前的 BD-09 轨迹 `expected` 执行严格的 [`Self::validate`]，再核对
+    /// 反解点列 `decoded` 点数一致且逐点偏移不超过 `max_drift_m`，既容忍坐标系往返
+    /// 精度损失，也能抓出报文阶段的坐标系错位、丢点或改点。
+    ///
+    /// # Errors
+    /// 送检前轨迹违反几何约束、反解点数不一致，或任意点偏移超过 `max_drift_m` 时返回错误。
+    pub fn validate_roundtrip(
+        &self,
+        expected: &[Point],
+        decoded: &[Point],
+        max_drift_m: f64,
+    ) -> Result<(), Error> {
+        if !max_drift_m.is_finite() || max_drift_m < 0.0 {
+            return Err(ErrorKind::fence("序列化校验容差无效".into()));
+        }
+        self.validate(expected)?;
+        if decoded.len() != expected.len() {
+            return Err(ErrorKind::fence(format!(
+                "报文反解点数与规划不一致（规划 {} 点，反解 {} 点）",
+                expected.len(),
+                decoded.len()
+            )));
+        }
+        for (index, (&want, &got)) in expected.iter().zip(decoded.iter()).enumerate() {
+            let drift = distance(want, got);
+            if !drift.is_finite() || drift > max_drift_m {
+                return Err(ErrorKind::fence(format!(
+                    "报文反解第 {} 点偏离规划轨迹 {drift:.2}m（容差 {max_drift_m:.2}m），疑似坐标转换或序列化异常",
+                    index + 1
+                )));
+            }
         }
         Ok(())
     }
@@ -586,5 +628,51 @@ mod tests {
         assert!(inside_or_boundary(&ring, anchor));
         assert!(!on_boundary(&ring, anchor));
         assert!(interior_anchor(&[p(0., 0.), p(1., 0.), p(2., 0.)]).is_none());
+    }
+
+    #[test]
+    fn validate_roundtrip_tolerates_bd09_gcj02_precision_and_catches_real_drift() {
+        let roundtrip = |pt: Point| -> Point {
+            let (glat, glng) = crate::api::coord::bd09_to_gcj02(pt.0, pt.1);
+            let glat = (glat * 1e7).round() / 1e7;
+            let glng = (glng * 1e7).round() / 1e7;
+            crate::api::coord::gcj02_to_bd09(glat, glng)
+        };
+        for base in [
+            (34.226_782, 117.207_937),
+            (30.0, 104.0),
+            (39.9, 116.4),
+            (45.75, 126.63),
+        ] {
+            let dlat = 50.0 / m_per_deg_lat(base.0);
+            let dlng = 50.0 / m_per_deg_lng(base.0);
+            // 故意让路线经过围栏边界顶点，验证 0.1~0.2m 往返漂移不会误判越界。
+            let fence = vec![
+                base,
+                (base.0, base.1 + dlng),
+                (base.0 + dlat, base.1 + dlng),
+                (base.0 + dlat, base.1),
+            ];
+            let expected = vec![
+                base,
+                (base.0, base.1 + dlng),
+                (base.0 + dlat, base.1 + dlng),
+            ];
+            let decoded: Vec<_> = expected.iter().copied().map(roundtrip).collect();
+            let c = RouteConstraints {
+                fence,
+                start: Some(expected[0]),
+                end: Some(expected[2]),
+                ..Default::default()
+            };
+            // 纯 validate 在这些坐标上会因 0.06~0.13m 往返误差而误拒；validate_roundtrip 应放行。
+            c.validate_roundtrip(&expected, &decoded, 0.5).unwrap();
+
+            // 丢点或坐标错位（未转坐标系）必须拦住。
+            assert!(c.validate_roundtrip(&expected, &decoded[..2], 0.5).is_err());
+            let mut shifted = decoded.clone();
+            shifted[0] = crate::api::coord::bd09_to_gcj02(expected[0].0, expected[0].1);
+            assert!(c.validate_roundtrip(&expected, &shifted, 0.5).is_err());
+        }
     }
 }
